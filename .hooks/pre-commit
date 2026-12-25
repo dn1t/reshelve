@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+PATH="$HOME/.cargo/bin:$PATH"
+
+if git diff --cached --quiet -- '*.rs' '*.toml' Cargo.lock; then
+  exit 0
+fi
+
+partial=$(git diff --name-only -- '*.rs' | while IFS= read -r file; do
+  git diff --cached --quiet -- "$file" || echo "$file"
+done)
+
+if [ -n "$partial" ]; then
+  if ! cargo fmt --all --check >/dev/null; then
+    echo "Not formatted, and these files are only partly staged:" >&2
+    echo "$partial" >&2
+    echo "Run 'cargo fmt --all', stage what you want, and commit again." >&2
+    exit 1
+  fi
+else
+  staged=$(mktemp)
+  trap 'rm -f "$staged"' EXIT
+  git diff --cached --name-only -z --diff-filter=ACMR -- '*.rs' >"$staged"
+  cargo fmt --all
+  if [ -s "$staged" ]; then
+    xargs -0 git add -- <"$staged"
+  fi
+fi
+
+cargo clippy --workspace --all-targets -- -D warnings
