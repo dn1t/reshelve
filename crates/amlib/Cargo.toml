@@ -1,0 +1,8 @@
+[package]
+name = "amlib"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Manage your Apple Music / iCloud Music Library: upload, edit tags, artwork, playlists"
+keywords = ["apple-music", "icloud", "daap", "itunes"]
+license = "MIT OR Apache-2.0"
