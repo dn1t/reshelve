@@ -245,6 +245,7 @@ dependencies = [
  "log",
  "reqwest",
  "ring",
+ "serde_json",
  "tokio",
 ]
 

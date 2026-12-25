@@ -2,4 +2,5 @@
 
 pub mod auth;
 pub mod net;
+pub mod ops;
 pub mod wire;
