@@ -6,3 +6,7 @@ publish = false
 description = "Manage your Apple Music / iCloud Music Library: upload, edit tags, artwork, playlists"
 keywords = ["apple-music", "icloud", "daap", "itunes"]
 license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+ring = "0.17"
