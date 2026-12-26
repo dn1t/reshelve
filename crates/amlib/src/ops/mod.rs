@@ -4,6 +4,7 @@ pub mod artwork;
 pub mod delete;
 pub mod edits;
 pub mod history;
+pub mod import;
 pub mod link;
 pub mod playlists;
 pub mod undo;
