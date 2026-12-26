@@ -291,12 +291,13 @@ impl Linker<'_> {
   /// Link the songs. CANNOT be taken back, only replaced by another link. Names and covers are
   /// changed for a moment and put back. `files` are the songs' own files or folders, for covers
   /// there is no copy of. Returns the run's name.
-  pub async fn run(&self, lib: Library, goal: &Goal, files: &[PathBuf]) -> Result<String> {
+  pub async fn run(&self, goal: &Goal, files: &[PathBuf]) -> Result<String> {
     ensure!(
       !self.cli.is_dry_run(),
       "this client is a dry run, so nothing can be sent"
     );
 
+    let lib = Library::read(self.cli).await?;
     let tracks = Track::list(&lib.items);
     let songs = songs_of(&tracks, goal)?;
     let own: Vec<&Track> = songs
@@ -419,7 +420,7 @@ impl Linker<'_> {
     sure: Option<u64>,
   ) -> Result<Picked> {
     if song.has_custom_artwork() {
-      artwork::remove(self.cli, &[song], run).await?;
+      artwork::take_off(self.cli, &[song], run).await?;
     }
 
     let lib = Library::read(self.cli).await?;
@@ -691,9 +692,7 @@ impl Linker<'_> {
       return Ok(());
     }
 
-    self
-      .run(Library::read(self.cli).await?, &goal, files)
-      .await?;
+    self.run(&goal, files).await?;
 
     Ok(())
   }

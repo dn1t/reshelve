@@ -107,12 +107,14 @@ pub fn with_status(row: &[Node], field: &Field, mut changes: Vec<Change>) -> Vec
   let Some(new) = changes.first().and_then(|c| c.new.clone()) else {
     return changes;
   };
+
   let code = match field.name {
     "albumStars" => body::ALBUM_STATUS,
     // The server cannot be made to drop this one again, so it is touched only where it says otherwise.
     "stars" if history::now(row, body::SONG_STATUS) == [body::COMPUTED] => body::SONG_STATUS,
     _ => return changes,
   };
+
   let status = if new.iter().all(|b| *b == 0) {
     body::COMPUTED
   } else {
@@ -217,6 +219,7 @@ fn from_snapshot(restore: &Restore) -> Result<impl Fn(u32, &[Node]) -> Result<Va
         .iter()
         .map(|f| {
           let mut v = vec![(f.code, history::now(old, f.code))];
+
           if let Some(width) = f.form.width() {
             if v[0].1.is_empty() {
               v[0].1 = vec![0; width]; // not listed is 0
@@ -303,17 +306,20 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
       ));
     }
   }
+
   if given("sortAlbumArtist") {
     notes.push(
       "the server gives sortAlbumArtist to every song with the same album artist, not only the chosen ones"
         .into(),
     );
   }
+
   if let Some((_, v)) = set.iter().find(|(f, _)| f.name == "albumArtist")
     && !given("sortAlbumArtist")
   {
     let to = String::from_utf8_lossy(&v[0].1).into_owned();
     let rows = by_id(&lib.items);
+
     if let Some(has) = rows
       .values()
       .filter(|it| album_artist(it) == to)
@@ -325,6 +331,7 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
       ));
     }
   }
+
   if given("compilation") {
     notes.push(
       "the server changes compilation for every song of the album, not only the chosen ones; undo takes all of it back"
@@ -336,9 +343,11 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
 
   for (i, (song, row)) in songs.iter().enumerate() {
     let mut values = set.clone();
+
     if !picked.contains(song) {
       values.retain(|(f, _)| f.name == "albumStars"); // here only for its album
     }
+
     if let Some((field, old, new)) = replace {
       let now = String::from_utf8(history::now(row, field.code))
         .map_err(|_| anyhow!("{} of song {song} is not readable text", field.name))?;
@@ -347,6 +356,7 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
         vec![(field.code, now.replace(old.as_str(), new).into_bytes())],
       ));
     }
+
     // Songs pulled in for their album come after the chosen ones and are not numbered.
     if edit.number_tracks && picked.contains(song) {
       let n = |n: usize| {
@@ -359,6 +369,7 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
         values.push((field, vec![(field.code, v)]));
       }
     }
+
     if let Some(restore) = &restore {
       values.extend(restore(*song, row)?);
     }
@@ -539,7 +550,8 @@ fn track_edit(entries: &[Entry], places: &[usize]) -> TrackEdit {
 }
 
 /// Record field changes, send them, then compare the library with what was sent.
-/// `run` is the run to record it in; without one a new one is begun.
+/// `run` is the run to record it in; without one a new one is begun. `Sending::max_requests` holds
+/// only for a run of its own.
 pub async fn apply(
   cli: &StoreClient,
   how: &Sending,
@@ -550,38 +562,46 @@ pub async fn apply(
   if entries.is_empty() {
     return Ok(Sent::default());
   }
+
   ensure!(how.batch > 0, "a request needs at least one song");
   ensure!(
     !cli.is_dry_run(),
     "this client is a dry run, so nothing can be sent"
   );
+
   if run.is_none() {
     guard_names(&lib.items, &entries, how.allow_link)?;
   }
 
-  let mut own = None;
-  let run = match run {
-    Some(run) => run,
-    None => own.insert(Run::begin(&how.history, cli, &lib.items).await?),
-  };
-  // Where linking is allowed, say afterwards whether the new names caused it.
-  let named: Vec<u32> = entries
+  // New names can make Apple link the songs, or link them to another album. Say so afterwards.
+  let named = entries
     .iter()
-    .filter(|e| {
-      e.changes
-        .iter()
-        .any(|c| ["asal", "asaa", "asar"].contains(&c.code.as_str()))
-    })
-    .map(|e| e.song)
+    .any(|e| ["album", "albumArtist", "artist"].contains(&e.what.as_str()));
+  let watch = run.is_none() && named;
+  let songs: Vec<u32> = grouped(&entries)
+    .iter()
+    .map(|g| entries[g[0]].song)
     .collect();
-  let watch = how.allow_link && !run.linking && !named.is_empty();
+
   let before = if watch {
     link::links(cli, &lib.items).await
   } else {
     None
   };
+
+  // What is part of a longer run has to be done before the run goes on.
+  let most = how.max_requests.filter(|_| run.is_none());
+
+  let mut own = None;
+
+  let run = match run {
+    Some(run) => run,
+    None => own.insert(Run::begin(&how.history, cli, &lib.items).await?),
+  };
+
   let first = run.entries.len();
   let several = grouped(&entries).len() > how.batch;
+
   // With one request, "planned" right before it says as much.
   run.plan_all(
     entries,
@@ -590,12 +610,13 @@ pub async fn apply(
   )?;
 
   let todo = (first..run.entries.len()).collect();
-  let songs_left = send(cli, how, run, todo, lib.revision)
-    .await
-    .with_context(|| format!("run {}", run.id))?;
+  let sent = send(cli, how, most, run, todo, lib.revision).await;
+
   if watch {
-    link::report(cli, before, &named, None).await;
+    link::report(cli, before, &songs, None).await;
   }
+
+  let songs_left = sent.with_context(|| format!("run {}", run.id))?;
 
   Ok(Sent {
     run: Some(run.id.clone()),
@@ -608,6 +629,7 @@ pub async fn apply(
 async fn send(
   cli: &StoreClient,
   how: &Sending,
+  most: Option<usize>,
   run: &mut Run,
   todo: Vec<usize>,
   mut revision: u32,
@@ -621,24 +643,28 @@ async fn send(
   let mut sent: Vec<usize> = Vec::new();
 
   for (n, batch) in batches.iter().enumerate() {
-    if how.max_requests.is_some_and(|m| n >= m) {
+    if most.is_some_and(|m| n >= m) {
       check(cli, run, &sent).await?;
       return Ok(songs.len() - n * how.batch);
     }
+
     if n > 0 {
       tokio::time::sleep(how.pause).await;
     }
 
     let current = cli.current_revision(0).await?;
+
     if run.linking {
       revision = current;
     }
+
     ensure!(
       current == revision,
       "the library was changed elsewhere meanwhile (revision {revision} -> {current}), so nothing more was sent"
     );
 
     let places: Vec<usize> = batch.iter().flatten().copied().collect();
+
     if batches.len() > 1 {
       run.mark(&places, "planned")?;
     }
@@ -651,13 +677,16 @@ async fn send(
         return Err(e.context(format!("request {} of {} failed", n + 1, batches.len())));
       }
     };
+
     let next = daap::find_u32(&reply, "musr").unwrap_or(0);
     let jumped = !run.linking && next != revision + 1;
 
     sent.extend(&places);
+
     if batches.len() > 1 {
       run.mark(&places, "sent")?;
     }
+
     // Look at the first batch before sending the rest.
     if n == 0 || jumped {
       check(cli, run, &sent).await?;
@@ -667,6 +696,7 @@ async fn send(
         "something else changed the library at the same moment (revision {revision} -> {next}), so it stopped here"
       );
     }
+
     revision = next;
   }
 
@@ -694,16 +724,19 @@ async fn check(cli: &StoreClient, run: &mut Run, places: &[usize]) -> Result<()>
     let rows = by_id(&after);
 
     wrong.clear();
+
     for i in places {
       let e = &mut run.entries[*i];
       let seen = match rows.get(&e.song) {
         Some(row) => e.read_back(row),
         None => Err("the song is gone from the library".into()),
       };
+
       e.state = match &seen {
         Ok(()) => "confirmed".into(),
         Err(why) => format!("sent, but {why}"),
       };
+
       wrong.extend(
         seen
           .err()
@@ -724,6 +757,7 @@ async fn check(cli: &StoreClient, run: &mut Run, places: &[usize]) -> Result<()>
     } else {
       String::new()
     };
+
     bail!(
       "the library is not as the edit should leave it ({} of {} change(s) show):\n  {}{more}",
       places.len() - wrong.len(),
@@ -785,6 +819,7 @@ pub fn pending(lib: &Library, entries: &[Entry]) -> Result<Pending> {
       } else {
         "the song is no longer in the library"
       };
+
       out.left.push(Left {
         entry: e.clone(),
         why: why.into(),
@@ -804,6 +839,11 @@ pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<(Sent,
   );
   let (id, entries) = history::load(&how.history, id)?;
   delete::refuse(&id, &entries)?;
+  ensure!(
+    !link::is_link(&how.history, &id),
+    "run {id} links songs to an album; `Linker::resume` goes on with it"
+  );
+
   let lib = Library::read(cli).await?;
   let Pending { todo, done, left } = pending(&lib, &entries)?;
 
@@ -816,10 +856,11 @@ pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<(Sent,
   let songs_left = if todo.is_empty() {
     0
   } else {
-    send(cli, how, &mut run, todo, lib.revision)
+    send(cli, how, how.max_requests, &mut run, todo, lib.revision)
       .await
       .with_context(|| format!("run {id}"))?
   };
+
   let sent = Sent {
     run: Some(id),
     songs_left,
@@ -870,6 +911,7 @@ pub fn undo(lib: &Library, id: &str, chosen: &[Entry], force: bool) -> Result<Un
       leave("only changes to fields can be undone so far".into());
       continue;
     }
+
     let Some(row) = rows.get(&e.song) else {
       leave("the song is no longer in the library".into());
       continue;
@@ -885,6 +927,7 @@ pub fn undo(lib: &Library, id: &str, chosen: &[Entry], force: bool) -> Result<Un
           .collect();
         let title = daap::find_str(row, "minm").unwrap_or_default();
         let mut undone = Entry::new(&e.what, e.song, &title, changes);
+
         undone.undoes = Some(format!("{id}:{}", e.n));
         out.entries.push(undone);
       }
@@ -922,6 +965,7 @@ pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
     let text = |code| daap::find_str(row, code).unwrap_or_default();
     format!("{} — {}", text("minm"), text("asar"))
   };
+
   let mut out = Vec::new();
 
   for row in listed(&a) {
@@ -932,6 +976,7 @@ pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
     };
 
     let mut codes: Vec<&str> = Vec::new();
+
     for n in row.iter().chain(then.iter()) {
       if let Node::Leaf { code, .. } = n
         && !codes.contains(&code.as_str())
@@ -942,6 +987,7 @@ pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
 
     for code in codes {
       let (x, y) = (history::now(row, code), history::now(then, code));
+
       if x != y && !(same(&x, &y) && body::FIELDS.iter().any(|f| f.code == code)) {
         out.push(format!(
           "{id} {}: {}: {} -> {}",
@@ -960,6 +1006,7 @@ pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
       out.push(format!("new: {id} {}", title(row)));
     }
   }
+
   out.extend(playlists::compare(
     &load(old, "playlists.dmap")?,
     &load(new, "playlists.dmap")?,
@@ -1049,6 +1096,7 @@ mod tests {
       number_tracks: true,
       ..Edit::default()
     };
+
     let entries = plan(&library(), &[2, 1], &edit).unwrap().entries;
     let numbers: Vec<_> = entries
       .iter()
@@ -1088,6 +1136,7 @@ mod tests {
       revision: 5,
       items: vec![song(1, "uno", "A")],
     };
+
     let undo = undo(&after, "20261226-000000", &entries, false).unwrap();
 
     assert!(undo.left.is_empty());

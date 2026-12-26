@@ -121,8 +121,10 @@ async fn listing(cli: &StoreClient, kind: u8) -> Result<Vec<Node>> {
 /// Something that can be loved or pinned: a song, album, artist or playlist.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Thing {
-  kind: u8,
-  key: Vec<u8>,
+  /// 1 playlist, 2 song, 6 artist, 7 album.
+  pub kind: u8,
+  /// The server's id: `miid` for songs and playlists, `arid` for artists, `ajAi` for albums.
+  pub key: Vec<u8>,
 }
 
 impl Thing {
@@ -643,6 +645,7 @@ pub async fn undo(
   entries: &[Entry],
   force: bool,
 ) -> Result<Option<String>> {
+  ensure!(wrote(entries), "run {id} changed no love or pins");
   let damaged = || anyhow!("run {id} is damaged");
   let e = entries.first().ok_or_else(damaged)?;
   let items = cli.items().await?;

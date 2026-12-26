@@ -322,6 +322,7 @@ pub async fn undo(
     !cli.is_dry_run(),
     "this client is a dry run, so nothing can be sent"
   );
+  ensure!(wrote(entries), "run {id} added nothing from Apple Music");
   ensure!(
     !entries.iter().any(|e| e.what == REMOVED),
     "run {id} took an addition out; add it again instead"

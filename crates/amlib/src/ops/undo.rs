@@ -1,17 +1,55 @@
 //! Take back a run that changed fields and covers of songs, linking runs included.
 //!
-//! Playlist runs have their own undo in `playlists`; uploads and deletions have none.
+//! Runs of playlists, love and pins, and of songs added from Apple Music are taken back by their own
+//! modules: `kind` says which. Uploads and deletions cannot be undone.
 
 use crate::net::catalog::Catalog;
 use crate::net::client::Track;
 use crate::net::courier::Image;
+use crate::ops::add;
 use crate::ops::artwork::{self, OldCover};
+use crate::ops::delete;
 use crate::ops::edits::{self, Left, Library};
 use crate::ops::history::{self, Entry, Run, Verdict};
 use crate::ops::link::{self, Linker};
+use crate::ops::marks;
+use crate::ops::playlists;
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Who takes a run back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+  /// Fields, covers and links of songs: `plan` and `apply`.
+  Songs,
+  /// Love and pins: `marks::undo`.
+  Marks,
+  /// Songs, albums and playlists added from Apple Music: `add::undo`.
+  Added,
+  /// `playlists::undo`.
+  Playlists,
+}
+
+/// Which undo these writes of run `id` need, as `history::load` gives them; an error if there is
+/// none.
+pub fn kind(id: &str, chosen: &[Entry]) -> Result<Kind> {
+  delete::refuse(id, chosen)?;
+  ensure!(
+    !chosen.iter().any(|e| e.what == history::UPLOAD),
+    "an upload cannot be undone here: that means deleting the song for good"
+  );
+
+  Ok(if marks::wrote(chosen) {
+    Kind::Marks
+  } else if add::wrote(chosen) {
+    Kind::Added
+  } else if playlists::wrote(chosen) {
+    Kind::Playlists
+  } else {
+    Kind::Songs
+  })
+}
 
 /// A cover to put back.
 pub struct CoverBack {
@@ -41,8 +79,8 @@ pub fn plan(
   force: bool,
 ) -> Result<Plan> {
   ensure!(
-    !chosen.iter().any(|e| e.what == history::UPLOAD),
-    "an upload cannot be undone here: that means deleting the song for good"
+    kind(id, chosen)? == Kind::Songs,
+    "run {id} did not change songs, so it is taken back another way"
   );
 
   let own = format!("{id}:");
@@ -95,7 +133,8 @@ pub fn plan(
   Ok(out)
 }
 
-/// Send a plan, recorded as a run of its own. Covers go before names: Apple looks up the album of a
+/// Send a plan, recorded as a run of its own. `lib` is what the plan was made from; nothing is sent
+/// if the library has changed since. Covers go before names: Apple looks up the album of a
 /// song that has no cover when its names change.
 pub async fn apply(with: &Linker<'_>, lib: &Library, plan: Plan) -> Result<()> {
   let Plan {
@@ -105,6 +144,10 @@ pub async fn apply(with: &Linker<'_>, lib: &Library, plan: Plan) -> Result<()> {
     ..
   } = plan;
   let (cli, sending) = (with.cli, with.sending);
+  ensure!(
+    !cli.is_dry_run(),
+    "this client is a dry run, so nothing can be sent"
+  );
 
   // Songs that end up without a cover of their own, or get names while they have none.
   let on: Vec<u32> = covers
@@ -132,6 +175,13 @@ pub async fn apply(with: &Linker<'_>, lib: &Library, plan: Plan) -> Result<()> {
   }
 
   if !fields.is_empty() || !covers.is_empty() {
+    let current = cli.current_revision(0).await?;
+    ensure!(
+      current == lib.revision,
+      "the library was changed elsewhere meanwhile (revision {} -> {current}), so nothing was sent",
+      lib.revision
+    );
+
     // Get every picture before changing anything.
     let mut images: Vec<(Image, Vec<&Track>)> = Vec::new();
 
@@ -165,7 +215,7 @@ pub async fn apply(with: &Linker<'_>, lib: &Library, plan: Plan) -> Result<()> {
       edits::apply(cli, sending, lib, fields, Some(&mut run)).await?;
     }
 
-    artwork::remove(cli, &bare, &mut run).await?;
+    artwork::take_off(cli, &bare, &mut run).await?;
   }
 
   with.mend_run(&id).await
@@ -176,4 +226,45 @@ async fn picture(catalog: &Catalog, album: u64) -> Result<Image> {
   let (_, url) = catalog.artwork(album).await?;
 
   Image::from_bytes(catalog.download(url).await?)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn wrote(what: &str) -> Result<Kind> {
+    kind("20261226-000000", &[Entry::new(what, 1, "One", vec![])])
+  }
+
+  #[test]
+  fn every_write_finds_its_undo() {
+    for (what, want) in [
+      ("title", Kind::Songs),
+      (history::COVER, Kind::Songs),
+      (link::LINK, Kind::Songs),
+      ("love of song", Kind::Marks),
+      ("pins: unpin", Kind::Marks),
+      ("added from Apple Music: song", Kind::Added),
+      ("added from Apple Music: playlist", Kind::Added),
+      ("playlist created", Kind::Playlists),
+      ("playlist name", Kind::Playlists),
+    ] {
+      assert_eq!(wrote(what).unwrap(), want, "{what}");
+    }
+
+    assert!(wrote(history::UPLOAD).is_err());
+    assert!(wrote(delete::DELETED).is_err());
+  }
+
+  #[test]
+  fn a_plan_is_only_for_songs() {
+    let lib = Library {
+      revision: 1,
+      items: vec![],
+    };
+
+    let pins = [Entry::new("pins: pin", 1, "One", vec![])];
+
+    assert!(plan(Path::new("."), &lib, "20261226-000000", &pins, false).is_err());
+  }
 }

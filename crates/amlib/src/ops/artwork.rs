@@ -6,7 +6,9 @@
 use crate::net::catalog::Catalog;
 use crate::net::client::{StoreClient, Track};
 use crate::net::courier::{Courier, Image};
+use crate::ops::edits::Sending;
 use crate::ops::history::{self, Change, Entry, Run};
+use crate::ops::link;
 use crate::wire::body;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Url;
@@ -147,14 +149,143 @@ fn entry(t: &Track, new: &str, run: &Run) -> Entry {
   e
 }
 
+/// These songs, in the order given.
+fn pick<'a>(tracks: &'a [Track], songs: &[u32]) -> Result<Vec<&'a Track>> {
+  ensure!(!songs.is_empty(), "which songs?");
+
+  songs
+    .iter()
+    .map(|id| {
+      tracks
+        .iter()
+        .find(|t| t.miid == *id)
+        .ok_or_else(|| anyhow!("track {id} is not in this library"))
+    })
+    .collect()
+}
+
+fn not_dry(cli: &StoreClient) -> Result<()> {
+  ensure!(
+    !cli.is_dry_run(),
+    "this client is a dry run, so nothing can be sent"
+  );
+
+  Ok(())
+}
+
+/// Give these songs the cover `img`. Returns the run's name. See `unrecoverable` first: a cover
+/// that this library never sent cannot be put back.
+pub async fn set(
+  cli: &StoreClient,
+  courier: &Courier<'_>,
+  history: &Path,
+  songs: &[u32],
+  img: &Image,
+) -> Result<String> {
+  not_dry(cli)?;
+
+  let listing = cli.items().await?;
+  let tracks = Track::list(&listing);
+  let targets = pick(&tracks, songs)?;
+
+  let mut run = Run::begin(history, cli, &listing).await?;
+  let id = run.id.clone();
+  upload(cli, courier, &targets, img, &mut run)
+    .await
+    .with_context(|| format!("run {id}"))?;
+
+  Ok(id)
+}
+
+/// Take the custom covers off those of these songs that have one. Returns the run's name; None if
+/// no song has one. Refuses where Apple could link a song because of it, unless
+/// `Sending::allow_link`; see `check_removal`.
+pub async fn remove(cli: &StoreClient, how: &Sending, songs: &[u32]) -> Result<Option<String>> {
+  not_dry(cli)?;
+
+  let listing = cli.items().await?;
+  let tracks = Track::list(&listing);
+  let mut targets = pick(&tracks, songs)?;
+
+  targets.retain(|t| t.has_custom_artwork());
+
+  if targets.is_empty() {
+    return Ok(None);
+  }
+
+  check_removal(&targets, how.allow_link)?;
+
+  // Where linking is allowed, say afterwards whether it happened.
+  let before = if how.allow_link {
+    link::links(cli, &listing).await
+  } else {
+    None
+  };
+
+  let mut run = Run::begin(&how.history, cli, &listing).await?;
+  let id = run.id.clone();
+  let done = take_off(cli, &targets, &mut run).await;
+
+  if how.allow_link {
+    let songs: Vec<u32> = targets.iter().map(|t| t.miid).collect();
+    link::report(cli, before, &songs, None).await;
+  }
+
+  done.with_context(|| format!("run {id}"))?;
+
+  Ok(Some(id))
+}
+
+/// Put Apple's pictures back on those of these songs that have a cover of their own or none. The
+/// server keeps no copy of the original token, so the catalog image goes up as custom artwork: the
+/// same picture, still "custom" to the library. Returns the run's name; None if all songs have
+/// Apple's picture already.
+pub async fn restore(
+  cli: &StoreClient,
+  courier: &Courier<'_>,
+  catalog: &Catalog,
+  history: &Path,
+  songs: &[u32],
+) -> Result<Option<String>> {
+  not_dry(cli)?;
+
+  let listing = cli.items().await?;
+  let tracks = Track::list(&listing);
+  let targets = pick(&tracks, songs)?;
+
+  // Every picture is fetched before anything is changed.
+  let mut ready = Vec::new();
+
+  for o in originals(catalog, &targets).await? {
+    let image = Image::from_bytes(catalog.download(o.url).await?)?;
+    ready.push((o.songs, image));
+  }
+
+  if ready.is_empty() {
+    return Ok(None);
+  }
+
+  let mut run = Run::begin(history, cli, &listing).await?;
+  let id = run.id.clone();
+
+  for (songs, image) in &ready {
+    upload(cli, courier, songs, image, &mut run)
+      .await
+      .with_context(|| format!("run {id}"))?;
+  }
+
+  Ok(Some(id))
+}
+
 /// Upload `img` to every target, then re-read the library to see that it took.
-pub async fn upload(
+pub(crate) async fn upload(
   cli: &StoreClient,
   courier: &Courier<'_>,
   targets: &[&Track],
   img: &Image,
   run: &mut Run,
 ) -> Result<()> {
+  not_dry(cli)?;
   run.keep_cover(&img.sha256_hex(), &img.bytes)?;
 
   for (i, t) in targets.iter().enumerate() {
@@ -221,32 +352,10 @@ pub async fn originals<'a>(catalog: &Catalog, targets: &[&'a Track]) -> Result<V
   Ok(out)
 }
 
-/// Put Apple's pictures back. The server keeps no copy of the original token, so the catalog image
-/// goes up as custom artwork: the same picture, still "custom" to the library.
-pub async fn restore(
-  cli: &StoreClient,
-  courier: &Courier<'_>,
-  catalog: &Catalog,
-  originals: &[Original<'_>],
-  run: &mut Run,
-) -> Result<()> {
-  // Every picture is fetched before anything is changed.
-  let mut ready = Vec::new();
+/// Take the custom covers off. The caller has made sure that Apple may link the songs or cannot.
+pub(crate) async fn take_off(cli: &StoreClient, targets: &[&Track], run: &mut Run) -> Result<()> {
+  not_dry(cli)?;
 
-  for o in originals {
-    let image = Image::from_bytes(catalog.download(o.url.clone()).await?)?;
-    ready.push((&o.songs, image));
-  }
-
-  for (songs, image) in ready {
-    upload(cli, courier, songs, &image, run).await?;
-  }
-
-  Ok(())
-}
-
-/// Take the custom covers off. See `check_removal` first.
-pub async fn remove(cli: &StoreClient, targets: &[&Track], run: &mut Run) -> Result<()> {
   if targets.is_empty() {
     return Ok(());
   }
@@ -285,7 +394,7 @@ pub async fn remove(cli: &StoreClient, targets: &[&Track], run: &mut Run) -> Res
 pub fn check_removal(targets: &[&Track], allow_link: bool) -> Result<()> {
   let mut songs = targets
     .iter()
-    .filter(|t| t.has_audio && t.matched.is_none() && t.catalog_album.is_none());
+    .filter(|t| t.matched.is_none() && t.catalog_album.is_none());
   let Some(first) = songs.next().filter(|_| !allow_link) else {
     return Ok(());
   };
@@ -296,4 +405,48 @@ pub fn check_removal(targets: &[&Track], allow_link: bool) -> Result<()> {
     first.miid,
     first.title
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::wire::daap::Node;
+
+  fn track(id: u32, catalog_album: u64) -> Track {
+    let leaf = |code: &str, bytes: Vec<u8>| Node::Leaf {
+      code: code.into(),
+      bytes,
+    };
+
+    let song = Node::Container {
+      code: "mlit".into(),
+      children: vec![
+        leaf("miid", id.to_be_bytes().into()),
+        leaf("aeCT", "ab".repeat(32).into()),
+        leaf("aePI", catalog_album.to_be_bytes().into()),
+      ],
+    };
+
+    Track::list(&[song]).remove(0)
+  }
+
+  #[test]
+  fn a_cover_stays_on_where_apple_could_link_the_song() {
+    let (upload, catalog) = (track(1, 0), track(2, 900));
+
+    // Its audio is not there yet, but Apple may look for its album all the same.
+    assert!(!upload.has_audio);
+    assert!(check_removal(&[&catalog, &upload], false).is_err());
+    assert!(check_removal(&[&catalog, &upload], true).is_ok());
+    assert!(check_removal(&[&catalog], false).is_ok());
+  }
+
+  #[test]
+  fn songs_are_picked_by_id_or_not_at_all() {
+    let tracks = [track(1, 0), track(2, 0)];
+
+    assert_eq!(pick(&tracks, &[2]).unwrap()[0].miid, 2);
+    assert!(pick(&tracks, &[2, 3]).is_err());
+    assert!(pick(&tracks, &[]).is_err());
+  }
 }

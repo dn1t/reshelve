@@ -539,6 +539,11 @@ pub fn show(code: &str, bytes: &[u8]) -> Option<String> {
   }
 }
 
+/// The same for any code, fields of songs included.
+fn words(code: &str, bytes: &[u8]) -> String {
+  show(code, bytes).unwrap_or_else(|| body::show(code, bytes))
+}
+
 /// The playlists at one revision, and the songs there are.
 struct Library {
   revision: u32,
@@ -855,6 +860,7 @@ fn sortable(lib: &Library, id: u32) -> Result<&List> {
 fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
   Ok(match action {
     Action::Create { name, songs, .. } => {
+      ensure!(!songs.is_empty(), "a new playlist needs songs");
       lib.check_songs(songs)?;
       creation(name, ORDINARY, time, Some(leaf("mida", pack(songs))))?
     }
@@ -1007,8 +1013,8 @@ fn differences(want: &[List], got: &[List]) -> Vec<String> {
             format!(
               "{:?}: {name} is {}, not {}",
               w.name(),
-              body::show(code, &g.get(code)),
-              body::show(code, &w.get(code))
+              words(code, &g.get(code)),
+              words(code, &w.get(code))
             )
           }),
       ),
@@ -1142,11 +1148,18 @@ pub async fn apply(
     return Ok(None);
   }
 
+  let publishing = matches!(ops[..], [Op::Create(_), Op::Set(_, PUBLIC, _)]);
   let mut run = Run::begin(history, cli, &lib.items).await?;
   let id = run.id.clone();
-  perform(cli, &mut lib, &mut run, ops.into_iter().zip(entries))
-    .await
-    .with_context(|| format!("run {id}"))?;
+  let done = perform(cli, &mut lib, &mut run, ops.into_iter().zip(entries)).await;
+
+  let done = if publishing {
+    done.context("the playlist may have been made without being public")
+  } else {
+    done
+  };
+
+  done.with_context(|| format!("run {id}"))?;
 
   Ok(Some(id))
 }
@@ -1547,6 +1560,10 @@ fn photo_back(
   }))
 }
 
+pub fn wrote(entries: &[Entry]) -> bool {
+  entries.iter().any(|e| e.what.starts_with("playlist "))
+}
+
 /// Work out how to take back playlist writes. `entries` are the chosen ones of run `id`: all of
 /// it, or one. `force` also undoes what was changed since. Read-only; send with `apply`.
 pub async fn undo(
@@ -1556,6 +1573,7 @@ pub async fn undo(
   entries: &[Entry],
   force: bool,
 ) -> Result<Plan> {
+  ensure!(wrote(entries), "run {id} changed no playlists");
   let lib = Library::read(cli).await?;
 
   if let [e] = entries
@@ -1801,8 +1819,8 @@ pub fn compare(old: &[Node], new: &[Node]) -> Result<Vec<String>> {
           "playlist {} {:?}: {name}: {} -> {}",
           l.id,
           l.name(),
-          show(code, &x).unwrap_or_else(|| body::show(code, &x)),
-          show(code, &y).unwrap_or_else(|| body::show(code, &y))
+          words(code, &x),
+          words(code, &y)
         ));
       }
     }

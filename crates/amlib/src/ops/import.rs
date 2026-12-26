@@ -283,6 +283,7 @@ impl Importer<'_> {
     }
 
     let mut run = Run::begin(&self.sending.history, self.cli, &listing).await?;
+    log::info!("run {}", run.id);
 
     for i in &plan.items {
       let song = i.cloud_id.unwrap_or(0) as u32;
