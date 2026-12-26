@@ -1,18 +1,9 @@
-use gpui_kit::component::{Theme, ThemeRegistry, label::Label};
+use gpui_kit::component::{Theme, ThemeRegistry};
 use gpui_kit::*;
 
-struct Shell;
+use crate::components::layout::shell::Shell;
 
-impl Render for Shell {
-  fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-    div()
-      .size_full()
-      .flex()
-      .items_center()
-      .justify_center()
-      .child(Label::new("Hello, world!"))
-  }
-}
+mod components;
 
 fn main() {
   application().with_assets(assets::Assets).run(|cx| {
