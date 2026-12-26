@@ -3,6 +3,7 @@
 pub mod add;
 pub mod artwork;
 pub mod delete;
+pub mod duplicates;
 pub mod edits;
 pub mod history;
 pub mod import;
