@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>back-off-delay-in-ms</key><integer>711</integer>
+  <key>status</key><integer>0</integer>
+  <key>protocol-version</key><integer>1</integer>
+  <key>tracks-available</key><integer>1</integer>
+  <key>min-compatible-version</key><integer>1</integer>
+  <key>all-work-completed</key><true/>
+  <key>match-session</key>
+  <dict>
+    <key>signature</key><data>AAAA</data>
+    <key>session-data</key><data>AAAA</data>
+    <key>certs</key>
+    <array>
+      <data>AAAA</data>
+      <data>AAAA</data>
+    </array>
+  </dict>
+</dict>
+</plist>

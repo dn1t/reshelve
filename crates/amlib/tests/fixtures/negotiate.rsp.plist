@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>back-off-delay-in-ms</key><integer>867</integer>
+  <key>status</key><integer>0</integer>
+  <key>protocol-version</key><integer>1</integer>
+  <key>upload-responses-url</key><string>https://genius-download.itunes.apple.com/SGCourier/uploadResponses/?redacted=1</string>
+  <key>min-compatible-version</key><integer>1</integer>
+  <key>download-requests-url</key><string>https://genius-download.itunes.apple.com/SGCourier/downloadRequests/?redacted=1</string>
+</dict>
+</plist>

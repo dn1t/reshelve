@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>back-off-delay-in-ms</key><integer>584</integer>
+  <key>consumed-messages</key><integer>1</integer>
+  <key>status</key><integer>0</integer>
+  <key>protocol-version</key><integer>1</integer>
+  <key>match-session</key>
+  <dict>
+    <key>signature</key><data>AAAA</data>
+    <key>session-data</key><data>AAAA</data>
+    <key>certs</key>
+    <array>
+      <data>AAAA</data>
+      <data>AAAA</data>
+    </array>
+  </dict>
+  <key>min-compatible-version</key><integer>1</integer>
+  <key>payload</key>
+  <array>
+    <dict>
+      <key>cloud-id</key><integer>182857262</integer>
+      <key>actions</key>
+      <array>
+        <dict>
+          <key>token-artwork</key><string>AD1BC6031D38146DDF9043E1BCE5A292AD131373FB02568F9B903AD42F01ED3E</string>
+          <key>action</key><string>complete</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

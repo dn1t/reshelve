@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>cuid</key>
+	<string>cccccccccccccccccccccccccccccccc</string>
+	<key>dsid</key>
+	<integer>10000000001</integer>
+	<key>itunes-platform</key>
+	<string>Windows</string>
+	<key>itunes-version</key>
+	<string>1.7.3.57</string>
+	<key>min-compatible-version</key>
+	<integer>1</integer>
+	<key>payload</key>
+	<dict>
+		<key>artwork</key>
+		<dict>
+			<key>file-size</key>
+			<integer>847056</integer>
+			<key>hash-values</key>
+			<dict>
+				<key>md5</key>
+				<string>ADB6297FEE60D9B3EBC11F8A334C1815</string>
+				<key>sha256</key>
+				<string>AD1BC6031D38146DDF9043E1BCE5A292AD131373FB02568F9B903AD42F01ED3E</string>
+			</dict>
+		</dict>
+		<key>cloud-ids</key>
+		<array>
+			<integer>182857262</integer>
+		</array>
+	</dict>
+	<key>protocol-version</key>
+	<integer>1</integer>
+	<key>troveid</key>
+	<string>77777777777777777777777777777777</string>
+</dict>
+</plist>

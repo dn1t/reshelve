@@ -227,6 +227,18 @@ pub fn http_date(t: SystemTime) -> String {
   )
 }
 
+pub fn crc32(bytes: &[u8]) -> u32 {
+  !bytes.iter().fold(!0, |crc, b| {
+    (0..8).fold(crc ^ u32::from(*b), |c, _| {
+      if c & 1 != 0 {
+        c >> 1 ^ 0xedb8_8320
+      } else {
+        c >> 1
+      }
+    })
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

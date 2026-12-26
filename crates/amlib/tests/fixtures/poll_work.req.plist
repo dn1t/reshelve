@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>cuid</key>
+	<string>cccccccccccccccccccccccccccccccc</string>
+	<key>dsid</key>
+	<integer>10000000001</integer>
+	<key>itunes-platform</key>
+	<string>Windows</string>
+	<key>itunes-version</key>
+	<string>1.7.3.57</string>
+	<key>min-compatible-version</key>
+	<integer>1</integer>
+	<key>protocol-version</key>
+	<integer>1</integer>
+	<key>troveid</key>
+	<string>77777777777777777777777777777777</string>
+</dict>
+</plist>
