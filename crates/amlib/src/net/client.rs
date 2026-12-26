@@ -400,6 +400,10 @@ impl StoreClient {
     self.read_pages(group_type, &url).await
   }
 
+  pub fn is_dry_run(&self) -> bool {
+    self.dry_run
+  }
+
   pub fn signer(&self) -> &dyn RequestSigner {
     self.signer.as_ref()
   }
