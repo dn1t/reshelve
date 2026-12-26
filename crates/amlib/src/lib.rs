@@ -4,4 +4,5 @@ pub mod auth;
 pub mod media;
 pub mod net;
 pub mod ops;
+pub mod sidecar;
 pub mod wire;
