@@ -723,7 +723,7 @@ impl Plan {
 
   /// What is still to do in a run.
   pub(crate) async fn resume(shared: &Shared, id: RunId) -> anyhow::Result<Self> {
-    let (_, entries) = journal::load(&shared.history, id.as_str())?;
+    let entries = journal::load(&shared.history, id.as_str())?;
     delete::refuse(id.as_str(), &entries)?;
     let library = Library::read(&shared.store).await?;
     let listing = library.listing()?;
@@ -762,7 +762,7 @@ impl Plan {
     let sending = shared.sending(self.max_requests, self.allows(Risk::MayLink));
 
     if let Some(revision) = self.library.as_ref().and_then(Library::revision) {
-      let current = cli.current_revision(0).await?;
+      let current = cli.current_revision().await?;
       anyhow::ensure!(
         current == revision,
         fault!(
@@ -804,8 +804,7 @@ impl Plan {
       Work::Upload(upload) => {
         let (mut files, options) = *upload;
         let covers = blocking(|| files.covers())?;
-        let mut options = options.prepare(&mut files.found, shared.endpoints.bag.as_deref())?;
-        options.allow_link = sending.allow_link;
+        let options = options.prepare(&mut files.found, shared.endpoints.bag.as_deref())?;
 
         let importer = Importer {
           cli,
@@ -828,7 +827,7 @@ impl Plan {
         let courier = shared.covers()?;
         shared
           .linker(cli, &sending, Some(&courier))
-          .resume(id.as_str(), &[])
+          .resume(id.as_str())
           .await?
       }
     }

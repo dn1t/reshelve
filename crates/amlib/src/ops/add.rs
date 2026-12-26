@@ -201,7 +201,7 @@ pub fn planned(title: &str) -> Entry {
 /// Add it, as "Add to Library" does; `title` is what `title` gave. Nothing new may appear, which is
 /// only logged and written down.
 pub async fn add(cli: &StoreClient, history: &Path, want: &CatalogItem, title: &str) -> Result<()> {
-  let revision = cli.current_revision(0).await?;
+  let revision = cli.current_revision().await?;
   let (lists, items) = (cli.playlists_all().await?, cli.items().await?);
 
   if let CatalogItem::Playlist(id) = want {
@@ -213,7 +213,7 @@ pub async fn add(cli: &StoreClient, history: &Path, want: &CatalogItem, title: &
 
   let (songs, sets) = (rows(&items), rows(&lists));
   let mut run = Run::begin(history, cli, &items).await?;
-  let current = cli.current_revision(0).await?;
+  let current = cli.current_revision().await?;
 
   ensure!(
     current == revision,
@@ -354,17 +354,13 @@ pub async fn plan_undo(
   force: bool,
 ) -> Result<Option<Removal>> {
   ensure!(
-    wrote(entries),
-    fault!(Invalid, "run {id} added nothing from Apple Music")
-  );
-  ensure!(
     !entries.iter().any(|e| e.what == REMOVED),
     fault!(
       Invalid,
       "run {id} took an addition out; add it again instead"
     )
   );
-  let revision = cli.current_revision(0).await?;
+  let revision = cli.current_revision().await?;
   let (lists, items) = (cli.playlists_all().await?, cli.items().await?);
   let (mut songs, mut sets) = (Vec::new(), Vec::new());
 
@@ -437,7 +433,7 @@ pub async fn plan_undo(
 pub async fn remove(cli: &StoreClient, history: &Path, what: Removal) -> Result<()> {
   let (before, before_sets) = (rows(&what.items), rows(&what.lists));
   let mut run = Run::begin(history, cli, &what.items).await?;
-  let mut current = cli.current_revision(0).await?;
+  let mut current = cli.current_revision().await?;
 
   ensure!(
     current == what.revision,

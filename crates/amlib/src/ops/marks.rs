@@ -473,7 +473,7 @@ async fn send_love(
   );
 
   let mut run = Run::begin(history, cli, items).await?;
-  let revision = cli.current_revision(0).await?;
+  let revision = cli.current_revision().await?;
   let at = run.plan(e, revision)?;
   let time = now()?;
   let fields = [tlv("aels", &new), u32_("aelr", time)].concat();
@@ -535,7 +535,7 @@ async fn send_pins(
   log::info!("pins: {} -> {}", show(&pack(old)), show(&pack(want)));
 
   let mut run = Run::begin(history, cli, items).await?;
-  let mut revision = cli.current_revision(0).await?;
+  let mut revision = cli.current_revision().await?;
   ensure!(
     pins(cli).await?.0 == old,
     fault!(
@@ -693,10 +693,6 @@ pub async fn undo(
   entries: &[Entry],
   force: bool,
 ) -> Result<Option<Plan>> {
-  ensure!(
-    wrote(entries),
-    fault!(Invalid, "run {id} changed no love or pins")
-  );
   let damaged = || fault!(Storage, "run {id} is damaged");
   let e = entries.first().ok_or_else(damaged)?;
   let mut undone = Entry::new(&e.what, e.song, &e.title, vec![]);

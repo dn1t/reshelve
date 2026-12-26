@@ -17,10 +17,7 @@ log = "0.4"
 base64 = "0.22"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
-  "cookies",
-] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

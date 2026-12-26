@@ -282,7 +282,7 @@ impl Spec {
             .ok()
             .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
         };
-        let n = n.filter(|n| width == 8 || *n < 1 << (8 * width));
+        let n = n.filter(|n| *n < 1 << (8 * width));
         let n = n.ok_or_else(|| {
           fault!(
             Invalid,
@@ -352,8 +352,6 @@ impl TrackEdit {
 /// The whole ChangeTracks command body.
 pub struct ChangeTracks {
   pub database_revision: u32, // musr: CURRENT revision from the live pull
-  pub item_kind: u8,          // 2 = song
-  pub login_id: u32,          // mlid (observed 0)
   pub utc_time: u32,          // mstc: Unix time the edit is sent
   pub edits: Vec<TrackEdit>,
 }
@@ -361,9 +359,9 @@ pub struct ChangeTracks {
 impl ChangeTracks {
   pub fn encode(&self) -> Vec<u8> {
     let mut parts = u32_("mstc", self.utc_time);
-    parts.extend(u32_("mlid", self.login_id));
+    parts.extend(u32_("mlid", 0));
     parts.extend(u32_("musr", self.database_revision));
-    parts.extend(u8_("mikd", self.item_kind));
+    parts.extend(u8_("mikd", 2)); // songs
 
     let mut items = Vec::new();
     for e in &self.edits {
@@ -433,8 +431,6 @@ mod tests {
   fn change_tracks_matches_capture() {
     let edit = ChangeTracks {
       database_revision: 0x01312d03,
-      item_kind: 2,
-      login_id: 0,
       utc_time: 0x6b223962, // 2026-12-16 07:10:26 UTC, the second it was sent
       edits: vec![TrackEdit {
         item_id: 182857270,

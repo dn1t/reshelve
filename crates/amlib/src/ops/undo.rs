@@ -18,8 +18,6 @@ use crate::ops::playlists;
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
-#[cfg(test)]
-use std::sync::Arc;
 
 /// Who takes a run back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,14 +132,6 @@ pub fn plan(
   chosen: &[Entry],
   force: bool,
 ) -> Result<Plan> {
-  ensure!(
-    kind(id, chosen)? == Kind::Songs,
-    fault!(
-      Invalid,
-      "run {id} did not change songs, so it is taken back another way"
-    )
-  );
-
   let own = format!("{id}:");
   // What a run took back itself is not to be brought back again.
   let (covers, fields): (Vec<Entry>, Vec<Entry>) = chosen
@@ -219,7 +209,7 @@ pub async fn apply(with: &Linker<'_>, lib: &Listing, plan: Plan) -> Result<()> {
     .collect();
 
   if !fields.is_empty() || !covers.is_empty() {
-    let current = cli.current_revision(0).await?;
+    let current = cli.current_revision().await?;
     ensure!(
       current == lib.revision,
       fault!(
@@ -301,17 +291,5 @@ mod tests {
 
     assert!(wrote(history::UPLOAD).is_err());
     assert!(wrote(delete::DELETED).is_err());
-  }
-
-  #[test]
-  fn a_plan_is_only_for_songs() {
-    let lib = Listing {
-      revision: 1,
-      items: Arc::default(),
-    };
-
-    let pins = [Entry::new("pins: pin", 1, "One", vec![])];
-
-    assert!(plan(Path::new("."), &lib, "20261226-000000", &pins, false).is_err());
   }
 }

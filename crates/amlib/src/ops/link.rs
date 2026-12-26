@@ -672,14 +672,14 @@ impl Linker<'_> {
 
   /// Go on with a run that broke off: what is still changed goes back first, then the songs without
   /// a link go through.
-  pub async fn resume(&self, id: &str, files: &[PathBuf]) -> Result<()> {
+  pub async fn resume(&self, id: &str) -> Result<()> {
     let history = &self.sending.history;
-    let (id, entries) = history::load(history, id)?;
-    let goal = left(history, &id, &entries)?;
+    let entries = history::load(history, id)?;
+    let goal = left(history, id, &entries)?;
     log::info!("{} song(s) are still to be linked", goal.songs.len());
 
     let lib = Listing::read(self.cli).await?;
-    let back = undo::plan(history, &lib, &id, &entries, false)?;
+    let back = undo::plan(history, &lib, id, &entries, false)?;
     let left: Vec<String> = back
       .left
       .iter()
@@ -700,7 +700,7 @@ impl Linker<'_> {
       return Ok(());
     }
 
-    self.run(&goal, files).await
+    self.run(&goal, &[]).await
   }
 
   /// Every song of the library as it was, the album linked.

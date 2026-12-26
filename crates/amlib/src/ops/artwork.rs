@@ -274,7 +274,7 @@ pub(crate) async fn take_off(cli: &StoreClient, targets: &[&Track], run: &mut Ru
   }
 
   let ids: Vec<u32> = targets.iter().map(|t| t.miid).collect();
-  let revision = cli.current_revision(0).await?;
+  let revision = cli.current_revision().await?;
   log::info!(
     "removing custom artwork from {} track(s) at revision {revision}",
     ids.len()

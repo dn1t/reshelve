@@ -189,7 +189,7 @@ pub async fn delete(cli: &StoreClient, history: &Path, what: Deletion) -> Result
     after: None,
   });
 
-  let current = cli.current_revision(0).await?;
+  let current = cli.current_revision().await?;
   ensure!(
     current == revision,
     fault!(

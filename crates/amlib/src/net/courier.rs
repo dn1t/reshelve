@@ -38,8 +38,6 @@ fn put_timeout(bytes: usize) -> Duration {
 pub struct Image {
   pub(crate) bytes: Vec<u8>,
   kind: &'static str,
-  /// What it is for the server: "artwork" or "lyrics".
-  asset: &'static str,
   /// What the server calls the job: "upload-track", or "upload-playlist" for a playlist's photo.
   action: &'static str,
   md5: [u8; 16],
@@ -82,15 +80,14 @@ impl Image {
       bail!(fault!(Media, "cover must be a JPEG or PNG file"));
     };
 
-    Ok(Self::asset(bytes, kind, "artwork"))
+    Ok(Self::of(bytes, kind))
   }
 
-  fn asset(bytes: Vec<u8>, kind: &'static str, asset: &'static str) -> Self {
+  fn of(bytes: Vec<u8>, kind: &'static str) -> Self {
     let (md5, sha256) = (codec::md5(&bytes), codec::sha256(&bytes));
     Self {
       bytes,
       kind,
-      asset,
       action: "upload-track",
       md5,
       sha256,
@@ -122,7 +119,7 @@ impl Image {
 
     Self {
       action: self.action,
-      ..Self::asset(bytes, self.kind, self.asset)
+      ..Self::of(bytes, self.kind)
     }
   }
 
@@ -261,7 +258,7 @@ impl Identity {
   fn negotiate_body(&self, cloud_id: u32, img: &Image) -> Value {
     self.envelope(Some(dict([
       (
-        img.asset,
+        "artwork",
         dict([
           ("file-size", Value::Int(img.bytes.len() as i64)),
           (
@@ -294,7 +291,7 @@ impl Identity {
           (
             "assets",
             dict([(
-              img.asset,
+              "artwork",
               dict([("response-code", Value::Int(put_status.into()))]),
             )]),
           ),
@@ -408,8 +405,8 @@ fn find_job(reply: &Value, cloud_id: u32, img: &Image) -> Result<Option<UploadJo
   };
 
   let info = action
-    .at(&["assets", img.asset, "upload-info"])
-    .ok_or_else(|| anyhow!("{} action has no {} upload-info", img.action, img.asset))?;
+    .at(&["assets", "artwork", "upload-info"])
+    .ok_or_else(|| anyhow!("{} action has no artwork upload-info", img.action))?;
   let hash = info
     .get("fileHash")
     .and_then(Value::as_str)
@@ -562,9 +559,6 @@ impl Courier {
         "content-type",
         HeaderValue::from_static("application/x-apple-plist"),
       );
-    }
-
-    if method == "POST" {
       map.insert("content-encoding", HeaderValue::from_static("gzip"));
     }
 
@@ -829,7 +823,6 @@ mod tests {
     Image {
       bytes: vec![0; 847056],
       kind: "JPEG",
-      asset: "artwork",
       action: "upload-track",
       md5: unhex("ADB6297FEE60D9B3EBC11F8A334C1815")
         .try_into()
@@ -841,10 +834,9 @@ mod tests {
   #[test]
   fn a_comment_makes_it_another_file() {
     assert_eq!(codec::crc32(b"IEND"), 0xae42_6082);
-    let png = Image::asset(
+    let png = Image::of(
       [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[7; 17], b"rest"].concat(),
       "PNG",
-      "artwork",
     )
     .for_playlist()
     .stamped("ab");
@@ -858,9 +850,7 @@ mod tests {
     );
     assert_eq!(png.action, "upload-playlist");
     assert_eq!(
-      Image::asset(vec![0xff, 0xd8, 9], "JPEG", "artwork")
-        .stamped("ab")
-        .bytes,
+      Image::of(vec![0xff, 0xd8, 9], "JPEG").stamped("ab").bytes,
       [0xff, 0xd8, 0xff, 0xfe, 0, 4, b'a', b'b', 9]
     );
   }

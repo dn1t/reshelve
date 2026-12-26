@@ -665,7 +665,6 @@ impl Library {
     };
 
     match code {
-      SEED => ids(bytes).iter().map(title).collect::<Vec<_>>().join(", "),
       "mida" => format!(
         "{} song(s): {}",
         bytes.len() / 4,
@@ -1188,7 +1187,7 @@ async fn perform(
       (*id, e.song) = (made, made);
     }
 
-    let current = cli.current_revision(0).await?;
+    let current = cli.current_revision().await?;
     ensure!(
       current == lib.revision,
       fault!(
@@ -1297,9 +1296,7 @@ fn kept_photo(root: &Path, token: &[u8]) -> Option<std::path::PathBuf> {
     .ok()?
     .flatten()
     .filter_map(|d| history::load(root, d.file_name().to_str()?).ok());
-  let mut hashes = runs
-    .flat_map(|(_, entries)| entries)
-    .filter_map(|e| sent(&e));
+  let mut hashes = runs.flatten().filter_map(|e| sent(&e));
 
   hashes.find_map(|sha| history::cover(root, &sha))
 }
@@ -1446,7 +1443,7 @@ async fn photo(
     run.keep_cover(&i.sha256_hex(), &i.bytes)?;
   }
 
-  let current = cli.current_revision(0).await?;
+  let current = cli.current_revision().await?;
   ensure!(
     current == lib.revision,
     fault!(
@@ -1609,10 +1606,6 @@ pub fn undo(
   entries: &[Entry],
   force: bool,
 ) -> Result<Plan> {
-  ensure!(
-    wrote(entries),
-    fault!(Invalid, "run {id} changed no playlists")
-  );
   let lib = Library::new(lib, lists)?;
 
   if let [e] = entries

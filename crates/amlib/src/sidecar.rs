@@ -125,10 +125,6 @@ impl SidecarSigner {
         Signer,
         "signer sidecar closed the connection without answering"
       )),
-      "ERR bad request (expected SIGN or AUTH)" => Err(fault!(
-        Signer,
-        "the running signer predates client keys; restart it"
-      )),
       s => Err(fault!(
         Signer,
         "signer sidecar refused: {}",

@@ -57,8 +57,6 @@ pub fn set_date_added(found: &mut Found, at: SystemTime) -> Result<()> {
 pub struct Options {
   /// The account bag, which names the upload's addresses.
   pub bag_url: String,
-  /// Upload songs without a cover, although Apple may then link them to albums of its catalog.
-  pub allow_link: bool,
   /// Send the files' sort names of album artists as they are, although Apple gives them to all
   /// songs of that artist.
   pub spread_sort_name: bool,
@@ -165,7 +163,7 @@ impl Importer<'_> {
     let listened = &o.listened;
 
     let without = bare(&found, covers);
-    if let (Some(first), false) = (without.first(), o.allow_link) {
+    if let (Some(first), false) = (without.first(), self.sending.allow_link) {
       return Err(fault!(
         Refused,
         "{} of {} have no cover, first {first:?}. Apple may then link them to an album of its catalog, which cannot be taken away again. Give a cover, or allow linking. Nothing was sent",
@@ -177,7 +175,7 @@ impl Importer<'_> {
     // A cover can only follow once the song is there. Until then Apple must not find its album.
     let mut names: Vec<Option<String>> = vec![None; total];
 
-    if !o.allow_link {
+    if !self.sending.allow_link {
       for i in covers.iter().flat_map(|c| &c.songs) {
         let artist = &mut found.songs[*i].1.tags.album_artist;
         names[*i] = Some(std::mem::replace(artist, HOLD.into()));

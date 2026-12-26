@@ -7,7 +7,6 @@
 use crate::edit::{Edit, Field, Restore, Value};
 use crate::error::fault;
 use crate::net::client::{StoreClient, Track, listed};
-use crate::ops::delete;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::ops::link;
 use crate::ops::upload::album_artist;
@@ -33,7 +32,7 @@ pub struct Listing {
 impl Listing {
   pub async fn read(cli: &StoreClient) -> Result<Listing> {
     // The revision first: anything that changes from here on makes it move.
-    let revision = cli.current_revision(0).await?;
+    let revision = cli.current_revision().await?;
     let items = cli.items().await?;
     ensure!(
       listed(&items).len() as u64 >= daap::find_u64(&items, "mtco"),
@@ -433,8 +432,6 @@ fn change_tracks(revision: u32, edits: Vec<TrackEdit>) -> Result<Vec<u8>> {
   Ok(
     ChangeTracks {
       database_revision: revision,
-      item_kind: 2,
-      login_id: 0,
       utc_time: now.as_secs() as u32,
       edits,
     }
@@ -490,11 +487,6 @@ pub async fn apply(
   if entries.is_empty() {
     return Ok(0);
   }
-
-  ensure!(
-    how.batch > 0,
-    fault!(Invalid, "a request needs at least one song")
-  );
 
   if run.is_none() {
     guard_names(&lib.items, &entries, how.allow_link)?;
@@ -575,7 +567,7 @@ async fn send(
       tokio::time::sleep(how.pause).await;
     }
 
-    let current = cli.current_revision(0).await?;
+    let current = cli.current_revision().await?;
 
     if run.linking {
       revision = current;
@@ -777,28 +769,15 @@ pub fn pending(lib: &Listing, entries: &[Entry]) -> Result<Pending> {
 /// Go on with a run that was stopped or broke off. What was changed since is left alone. Returns how
 /// many songs were left for later.
 pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<usize> {
-  ensure!(
-    how.batch > 0,
-    fault!(Invalid, "a request needs at least one song")
-  );
-  let (id, entries) = history::load(&how.history, id)?;
-  delete::refuse(&id, &entries)?;
-  ensure!(
-    !link::is_link(&how.history, &id),
-    fault!(
-      Invalid,
-      "run {id} links songs to an album; it is resumed another way"
-    )
-  );
-
+  let entries = history::load(&how.history, id)?;
   let lib = Listing::read(cli).await?;
   let Pending { todo, done, .. } = pending(&lib, &entries)?;
 
   let planned: Vec<Entry> = todo.iter().map(|i| entries[*i].clone()).collect();
   guard_names(&lib.items, &planned, how.allow_link)?;
 
-  let mut run = Run::reopen(&how.history, &id, entries)?;
-  cli.began(&id);
+  let mut run = Run::reopen(&how.history, id, entries)?;
+  cli.began(id);
   run.mark(&done, "confirmed")?;
 
   if todo.is_empty() {
@@ -819,29 +798,10 @@ pub struct Undo {
 /// Work out how to take back these writes of run `id`, as `history::load` gives them. What someone
 /// changed since is left alone unless `force`. Field changes only. Offline.
 pub fn undo(lib: &Listing, id: &str, chosen: &[Entry], force: bool) -> Result<Undo> {
-  ensure!(
-    !chosen.iter().any(|e| e.what == history::UPLOAD),
-    fault!(
-      Invalid,
-      "an upload cannot be undone here: that means deleting the song for good"
-    )
-  );
-
-  delete::refuse(id, chosen)?;
-
   let rows = by_id(&lib.items);
   let mut out = Undo::default();
 
   for e in chosen {
-    // What a run took back itself is not to be brought back again.
-    if e
-      .undoes
-      .as_ref()
-      .is_some_and(|u| u.starts_with(&format!("{id}:")))
-    {
-      continue;
-    }
-
     let mut leave = |why: String| {
       out.left.push(Left {
         entry: e.clone(),

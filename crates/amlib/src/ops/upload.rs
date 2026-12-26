@@ -405,13 +405,7 @@ impl Plan {
       .collect();
     let resumed = resumed.count();
     let new = items.iter().filter(|i| !i.already).count();
-    let all: Result<Vec<Value>> = playlists
-      .iter()
-      .map(|p| match p.kind == GENIUS && !GENIUS_PROVEN {
-        true => Err(anyhow!("playlist {:?} is a Genius playlist", p.name)),
-        false => p.entry(ids, &described),
-      })
-      .collect();
+    let all: Result<Vec<Value>> = playlists.iter().map(|p| p.entry(ids, &described)).collect();
     let partial = only_new || all.is_err();
 
     if partial {
@@ -795,10 +789,9 @@ const FOLDER: i64 = 4;
 const FAVORITES: i64 = 10;
 /// Added from Apple Music. The library holds only a link: a catalog id, but no name and no songs [live 2026-12-25].
 const ADDED: i64 = 7;
-/// Made from a seed song. Music.app describes it with its rules, its seeds and its songs (`sub_1003C0864`).
+/// Made from a seed song. No recording shows Apple's app describing one (it left all playlists out), so uploads next to
+/// one are partial.
 const GENIUS: i64 = 3;
-/// No recording shows Apple's app describing one (it left all playlists out), so uploads next to one are partial.
-const GENIUS_PROVEN: bool = false;
 
 /// Every field such playlists had in the captures.
 const PLAYLIST_FIELDS: [&str; 30] = [
@@ -937,12 +930,6 @@ impl Playlist {
       ));
     }
 
-    if kind == GENIUS && (seeds.is_empty() || seeds.contains(&0)) {
-      unknown.push(format!(
-        "Genius playlist {name:?} was listed without the song it was made from"
-      ));
-    }
-
     if n("miid") == 0 || unknown.is_empty() && count != songs.len() as u64 {
       bail!("playlist {name:?} was listed incompletely; nothing was sent");
     }
@@ -998,16 +985,15 @@ impl Playlist {
 
   /// `described` holds the cloud ids of the tracks in the same request.
   fn entry(&self, ids: &Identity, described: &[i64]) -> Result<Value> {
+    if self.kind == GENIUS {
+      bail!("playlist {:?} is a Genius playlist", self.name);
+    }
+
     if let Some(why) = &self.unknown {
       bail!("{why}");
     }
 
-    if self
-      .songs
-      .iter()
-      .chain(&self.seeds)
-      .any(|id| !described.contains(id))
-    {
+    if self.songs.iter().any(|id| !described.contains(id)) {
       bail!(
         "playlist {:?} has a song this tool cannot describe",
         self.name
@@ -1035,21 +1021,6 @@ impl Playlist {
 
     match self.kind {
       ORDINARY => drop(d.insert("items".into(), Value::Array(songs.collect()))),
-      GENIUS => {
-        let seed = |id: &i64| {
-          dict([
-            ("persistent-id", Value::Int(local_id("cloud", ids, *id))),
-            ("cloud-id", Value::Int(*id)),
-          ])
-        };
-
-        d.insert("data".into(), Value::Raw("data".into(), b64(&self.rules)));
-        d.insert(
-          "genius-seed-tracks".into(),
-          Value::Array(self.seeds.iter().map(seed).collect()),
-        );
-        d.insert("items".into(), Value::Array(songs.collect()));
-      }
       SMART | FAVORITES => {
         drop(d.insert("data".into(), Value::Raw("data".into(), b64(&self.rules))))
       }
@@ -1966,7 +1937,7 @@ mod tests {
   use crate::wire::daap::{parse, tlv, u8_, u32_};
 
   /// A Genius playlist as the cloud lists it (seen 2026-12-25), with made-up ids.
-  fn genius(seeds: &[u32]) -> Vec<Node> {
+  fn genius() -> Vec<Node> {
     let song = |id: u32| tlv("mlit", &u32_("miid", id));
     let songs = [
       u32_("mstt", 200),
@@ -1981,13 +1952,7 @@ mod tests {
       u8_("aePK", GENIUS as u8),
       tlv("apso", &songs),
       u32_("miid", 900),
-      tlv(
-        "aeGS",
-        &seeds
-          .iter()
-          .flat_map(|s| u32_("miid", *s))
-          .collect::<Vec<_>>(),
-      ),
+      tlv("aeGS", &u32_("miid", 12)),
       u8_("aels", 1),
       u8_("ajPE", 1),
       tlv("ajPG", b""),
@@ -2004,42 +1969,8 @@ mod tests {
   }
 
   #[test]
-  fn a_genius_playlist_is_described_as_apple_does() {
-    let (ids, lists) = (ids(), Playlist::list(&genius(&[12])).unwrap());
-    let Value::Dict(d) = lists[0].entry(&ids, &[11, 12, 13]).unwrap() else {
-      panic!()
-    };
-
-    let pid = |id| ("persistent-id", Value::Int(local_id("cloud", &ids, id)));
-
-    assert_eq!(d["kind"], Value::Int(3));
-    assert_eq!(d["data"], Value::Raw("data".into(), b64(b"bplist00 rules")));
-    assert_eq!(
-      d["genius-seed-tracks"],
-      Value::Array(vec![dict([pid(12), ("cloud-id", Value::Int(12))])])
-    );
-    assert_eq!(
-      d["items"],
-      Value::Array(vec![dict([pid(12)]), dict([pid(11)]), dict([pid(13)])])
-    );
-    assert!(
-      lists[0].entry(&ids, &[11, 13]).is_err(),
-      "seed not described"
-    );
-  }
-
-  #[test]
-  fn a_genius_playlist_without_its_seed_is_refused() {
-    assert!(
-      Playlist::list(&genius(&[])).unwrap()[0]
-        .entry(&ids(), &[11, 12, 13])
-        .is_err()
-    );
-  }
-
-  #[test]
   fn next_to_a_genius_playlist_only_new_songs_are_described() {
-    let lists = Playlist::list(&genius(&[12])).unwrap();
+    let lists = Playlist::list(&genius()).unwrap();
     let plan = Plan::new(vec![], &ids(), &[], &lists, false).unwrap();
     assert!(
       plan.partial

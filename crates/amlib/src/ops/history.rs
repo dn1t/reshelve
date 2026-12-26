@@ -513,19 +513,8 @@ pub fn cover(root: &Path, token: &[u8]) -> Option<PathBuf> {
   Some(root.join("covers").join(token.to_lowercase())).filter(|p| p.is_file())
 }
 
-/// `<run>` or `<run>:<n>`: the run's name, and the entries meant.
-pub fn load(root: &Path, spec: &str) -> Result<(String, Vec<Entry>)> {
-  let (id, n) = match spec.split_once(':') {
-    Some((id, n)) => (
-      id,
-      Some(
-        n.parse::<usize>()
-          .map_err(|_| fault!(Invalid, "{n:?} is not the number of a write"))?,
-      ),
-    ),
-    None => (spec, None),
-  };
-
+/// What a run wrote.
+pub fn load(root: &Path, id: &str) -> Result<Vec<Entry>> {
   if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
     bail!(fault!(Invalid, "{id:?} is not the name of a run"));
   }
@@ -569,14 +558,7 @@ pub fn load(root: &Path, spec: &str) -> Result<(String, Vec<Entry>)> {
     }
   }
 
-  if let Some(n) = n {
-    entries.retain(|e| e.n == n);
-    if entries.is_empty() {
-      bail!(fault!(NotFound, "run {id} has no write {n}"));
-    }
-  }
-
-  Ok((id.into(), entries))
+  Ok(entries)
 }
 
 /// What was made in taking back write `of`: the ids of those songs or playlists.
@@ -588,7 +570,7 @@ pub fn undone_by(root: &Path, of: &str) -> Vec<u32> {
 
   runs
     .filter_map(|id| load(root, &id).ok())
-    .flat_map(|(_, e)| e)
+    .flatten()
     .filter(|e| e.undoes.as_deref() == Some(of))
     .map(|e| e.song)
     .collect()
@@ -609,7 +591,7 @@ pub fn runs(root: &Path) -> Vec<(String, Result<Vec<Entry>>)> {
   ids
     .into_iter()
     .map(|id| {
-      let entries = load(root, &id).map(|(_, entries)| entries);
+      let entries = load(root, &id);
       (id, entries)
     })
     .collect()
@@ -734,7 +716,7 @@ mod tests {
       .unwrap();
     file.write_all(b"{\"n\":2,\"wha").unwrap();
 
-    let (_, entries) = load(&root.0, id).unwrap();
+    let entries = load(&root.0, id).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].state, "confirmed");
 
@@ -748,7 +730,7 @@ mod tests {
 
   #[test]
   fn refuses_names_that_are_not_runs() {
-    for bad in ["", "../x", "20261225-000000:x"] {
+    for bad in ["", "../x", "20261225-000000:1"] {
       assert!(load(Path::new("."), bad).is_err(), "{bad}");
     }
   }

@@ -292,9 +292,9 @@ impl StoreClient {
   /// (captured live): `GET /daap/update?revision-number=0`.
   /// The server replies `mupd { mstt; musr }`. (The Windows AMPLibraryAgent uses a different
   /// POST /items shape, but our signer is the Android client, so we match it.)
-  /// `prev` is the client's known revision baseline; 0 asks for the current one immediately.
-  pub async fn current_revision(&self, prev: u32) -> anyhow::Result<u32> {
-    let url = format!("{}/update?revision-number={}", self.base, prev);
+  /// The number is the revision the client knows; 0 asks for the current one immediately.
+  pub async fn current_revision(&self) -> anyhow::Result<u32> {
+    let url = format!("{}/update?revision-number=0", self.base);
     // /update-specific headers from the live capture
     let extra = [
       ("Client-Cloud-DAAP-Request-Reason", "7"),

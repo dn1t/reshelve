@@ -4,7 +4,7 @@ use crate::edit::Field;
 use crate::error::{Error, Result, fault};
 use crate::library::{Cover, Item, Library, PlaylistId, SongId};
 use crate::ops::history::{self as journal, Entry};
-use crate::ops::{add, delete, edits, link, marks, playlists, undo};
+use crate::ops::{add, edits, link, marks, playlists, undo};
 use crate::wire::body;
 use std::collections::HashSet;
 use std::fmt;
@@ -344,12 +344,15 @@ impl Undo {
 
   /// The run's writes that are meant.
   pub(crate) fn entries(&self, root: &Path) -> anyhow::Result<Vec<Entry>> {
-    let spec = match self.write {
-      Some(n) => format!("{}:{n}", self.run),
-      None => self.run.to_string(),
-    };
-    let (id, entries) = journal::load(root, &spec)?;
-    delete::refuse(&id, &entries)?;
+    let mut entries = journal::load(root, self.run.as_str())?;
+
+    if let Some(n) = self.write {
+      entries.retain(|e| e.n == n);
+      anyhow::ensure!(
+        !entries.is_empty(),
+        fault!(NotFound, "run {} has no write {n}", self.run)
+      );
+    }
 
     Ok(entries)
   }

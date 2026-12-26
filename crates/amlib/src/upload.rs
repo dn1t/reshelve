@@ -281,7 +281,6 @@ impl UploadOptions {
 
     Ok(Options {
       bag_url: bag_url.unwrap_or(DEFAULT_BAG).into(),
-      allow_link: false,
       spread_sort_name: self.spread_sort_name,
       only_new: self.only_new,
       take_over: self.take_over,
