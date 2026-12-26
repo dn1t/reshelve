@@ -7,6 +7,7 @@
 use crate::net::client::{StoreClient, Track, listed};
 use crate::ops::delete;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
+use crate::ops::upload::album_artist;
 use crate::wire::body::{self, ChangeTracks, Field, Form, TrackEdit};
 use crate::wire::daap::{self, Node};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -364,13 +365,6 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
   }
 
   Ok(Plan { entries, notes })
-}
-
-fn album_artist(it: &[Node]) -> String {
-  daap::find_str(it, "asaa")
-    .filter(|a| !a.is_empty())
-    .or_else(|| daap::find_str(it, "asar"))
-    .unwrap_or_default()
 }
 
 /// The journal entries for new values of one song; none for a value it already has.

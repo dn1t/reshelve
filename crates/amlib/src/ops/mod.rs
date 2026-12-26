@@ -4,3 +4,4 @@ pub mod delete;
 pub mod edits;
 pub mod history;
 pub mod playlists;
+pub mod upload;
