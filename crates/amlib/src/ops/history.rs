@@ -6,6 +6,7 @@
 //! because the library has no known way to fetch a custom cover back. All of it is account data.
 
 use crate::net::client::StoreClient;
+use crate::ops::marks;
 use crate::ops::playlists;
 use crate::wire::body;
 use crate::wire::daap::{self, Node};
@@ -256,6 +257,10 @@ impl Entry {
 
 /// A stored value as a person would read it, whether a song's or a playlist's.
 fn shown(code: &str, bytes: &[u8]) -> String {
+  if code == marks::PINS {
+    return marks::show(bytes);
+  }
+
   playlists::show(code, bytes).unwrap_or_else(|| body::show(code, bytes))
 }
 
