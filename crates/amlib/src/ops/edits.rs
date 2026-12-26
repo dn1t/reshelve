@@ -5,6 +5,7 @@
 //! so a run that stops for any reason can be resumed or taken back.
 
 use crate::net::client::{StoreClient, Track, listed};
+use crate::ops::delete;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::wire::body::{self, ChangeTracks, Field, Form, TrackEdit};
 use crate::wire::daap::{self, Node};
@@ -787,6 +788,7 @@ pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<(Sent,
     "this client is a dry run, so nothing can be sent"
   );
   let (id, entries) = history::load(&how.history, id)?;
+  delete::refuse(&id, &entries)?;
   let lib = Library::read(cli).await?;
   let Pending { todo, done, left } = pending(&lib, &entries)?;
 
@@ -826,6 +828,8 @@ pub fn undo(lib: &Library, id: &str, chosen: &[Entry], force: bool) -> Result<Un
     !chosen.iter().any(|e| e.what == history::UPLOAD),
     "an upload cannot be undone here: that means deleting the song for good"
   );
+
+  delete::refuse(id, chosen)?;
 
   let rows = by_id(&lib.items);
   let mut out = Undo::default();

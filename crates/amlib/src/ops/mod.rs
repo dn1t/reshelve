@@ -1,4 +1,6 @@
 //! Operations on the library.
 
+pub mod delete;
 pub mod edits;
 pub mod history;
+pub mod playlists;
