@@ -1,24 +1,27 @@
 //! HTTP client for the store DAAP endpoints.
 //!
 //! CONFIRMED from the validated capture:
-//!   * base   https://librarydaap.itunes.apple.com/WebObjects/MZDaap.woa/daap
+//!   * base   <https://librarydaap.itunes.apple.com/WebObjects/MZDaap.woa/daap>
 //!   * edit   POST {base}/databases/{db}/edit        body = mebs { ... }
 //!   * reply  mebp { mstt; musr=<rev+1>; mlcl{ mlit{ miid; mstt } } }
 //!
 //! Every request to this (music) host is mescal-signed — both the `/edit` POST and the
 //! `/items` revision pull (the lib gate is `shouldMescalSignRequestsForMusicURL`). So we
-//! sign each request through a `RequestSigner` (see `crate::auth`). The signature is
+//! sign each request through a `Signer`. The signature is
 //! request- and time-bound, so it is produced per call, not reused.
 //!
 //! Reads use the Android client's shape (GET with a query string), confirmed live:
 //!   * revision  GET {base}/update?revision-number=0
 //!   * tracks    GET {base}/databases/{db}/items?meta=all[&dmap.paginationtoken=…]
 
-use crate::auth::RequestSigner;
+use crate::error::fault;
+use crate::plan::{Progress, Stage};
+use crate::signer::Signing;
 use crate::wire::body;
 use crate::wire::daap::{self, Node};
 use anyhow::{Context, anyhow};
 use reqwest::{Client, Url, redirect};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_BASE: &str = "https://librarydaap.itunes.apple.com/WebObjects/MZDaap.woa/daap";
@@ -55,60 +58,39 @@ pub struct Track {
   pub duration: u32,
   /// Set when Apple plays a catalog song instead of a file of ours (`aeCM` = matched).
   pub matched: Option<Match>,
-  /// In words, for a listing; empty without any.
-  pub stars: String,
-}
-
-fn stars(it: &[Node]) -> String {
-  let of = |what: &str, code, status| {
-    let n = daap::find_u64(it, code);
-    let by = if daap::find_u64(it, status) == u64::from(body::COMPUTED) {
-      " (not set by you)"
-    } else {
-      ""
-    };
-    (n > 0).then(|| format!("{what}{} stars{by}", n as f64 / 20.0))
-  };
-
-  [
-    of("", "asur", body::SONG_STATUS),
-    of("album ", "aslr", body::ALBUM_STATUS),
-  ]
-  .into_iter()
-  .flatten()
-  .collect::<Vec<_>>()
-  .join(", ")
+  /// The song's stars and the album's, each with who gave them. Only to tell whether they changed.
+  stars: [u64; 4],
 }
 
 impl Track {
   /// Every track in a library listing.
   pub fn list(nodes: &[Node]) -> Vec<Track> {
-    let text = |it: &[Node], code| daap::find_str(it, code).unwrap_or_default();
+    listed(nodes).into_iter().filter_map(Track::read).collect()
+  }
 
-    listed(nodes)
-      .iter()
-      .filter_map(|it| {
-        Some(Track {
-          miid: daap::find_u32(it, "miid")?,
-          title: text(it, "minm"),
-          artist: text(it, "asar"),
-          album: text(it, "asal"),
-          album_artist: text(it, "asaa"),
-          artwork_token: text(it, "aeCT"),
-          catalog_album: Some(daap::find_u64(it, "aePI")).filter(|id| *id != 0),
-          has_audio: matches!(
-            daap::find_u64(it, "aeCM"),
-            PURCHASED | MATCHED | UPLOADED | SUBSCRIPTION
-          ),
-          duration: daap::find_u32(it, "astm").unwrap_or(0),
-          stars: stars(it),
-          matched: (daap::find_u64(it, "aeCM") == MATCHED).then(|| Match {
-            song: daap::find_u64(it, "ajsa"),
-            rating: daap::find_u64(it, "ascr"),
-          }),
-        })
-      })
-      .collect()
+  /// One entry of a listing.
+  pub fn read(it: &[Node]) -> Option<Track> {
+    let text = |code| daap::find_str(it, code).unwrap_or_default();
+
+    Some(Track {
+      miid: daap::find_u32(it, "miid")?,
+      title: text("minm"),
+      artist: text("asar"),
+      album: text("asal"),
+      album_artist: text("asaa"),
+      artwork_token: text("aeCT"),
+      catalog_album: Some(daap::find_u64(it, "aePI")).filter(|id| *id != 0),
+      has_audio: matches!(
+        daap::find_u64(it, "aeCM"),
+        PURCHASED | MATCHED | UPLOADED | SUBSCRIPTION
+      ),
+      duration: daap::find_u32(it, "astm").unwrap_or(0),
+      matched: (daap::find_u64(it, "aeCM") == MATCHED).then(|| Match {
+        song: daap::find_u64(it, "ajsa"),
+        rating: daap::find_u64(it, "ascr"),
+      }),
+      stars: ["asur", body::SONG_STATUS, "aslr", body::ALBUM_STATUS].map(|c| daap::find_u64(it, c)),
+    })
   }
 
   /// This track as it was before, except that its audio may have arrived meanwhile.
@@ -136,12 +118,22 @@ pub fn listed(nodes: &[Node]) -> Vec<&[Node]> {
   items
 }
 
+/// Who gets to hear how far a run has come.
+pub type Watcher = Arc<dyn Fn(Progress) + Send + Sync>;
+
+/// The one library an account has.
+const DATABASE: u32 = 1;
+
+#[derive(Clone)]
 pub struct StoreClient {
   http: Client,
   base: String,
-  db: u32,
-  signer: Box<dyn RequestSigner>,
-  dry_run: bool,
+  signer: Signing,
+  watcher: Option<Watcher>,
+  /// The names of the runs begun so far.
+  runs: Arc<Mutex<Vec<String>>>,
+  /// What a person should know afterwards.
+  warnings: Arc<Mutex<Vec<String>>>,
 }
 
 /// Signed requests carry account tokens, so they may only go to `https://*<suffix>`, or to
@@ -181,12 +173,7 @@ fn describe_error_body(bytes: &[u8]) -> String {
 }
 
 impl StoreClient {
-  pub fn new(
-    base: String,
-    db: u32,
-    signer: Box<dyn RequestSigner>,
-    dry_run: bool,
-  ) -> anyhow::Result<Self> {
+  pub fn new(base: String, signer: Signing) -> anyhow::Result<Self> {
     check_url(&base, &base, ".itunes.apple.com").context("base URL")?;
     let http = Client::builder()
       .user_agent("Music/1.7.3") // generic client label; no personal data
@@ -198,10 +185,47 @@ impl StoreClient {
     Ok(Self {
       http,
       base,
-      db,
       signer,
-      dry_run,
+      watcher: None,
+      runs: Arc::default(),
+      warnings: Arc::default(),
     })
+  }
+
+  /// The same client for one more task, which counts its own runs.
+  pub fn task(&self, watcher: Option<Watcher>) -> Self {
+    Self {
+      watcher,
+      runs: Arc::default(),
+      warnings: Arc::default(),
+      ..self.clone()
+    }
+  }
+
+  /// Note that a run was begun or gone on with.
+  pub fn began(&self, run: &str) {
+    self.runs.lock().expect("no panic in here").push(run.into());
+  }
+
+  pub fn runs(&self) -> Vec<String> {
+    self.runs.lock().expect("no panic in here").clone()
+  }
+
+  /// Something a person should know, although it went on.
+  pub fn warn(&self, what: String) {
+    log::warn!("{what}");
+    self.warnings.lock().expect("no panic in here").push(what);
+  }
+
+  pub fn warnings(&self) -> Vec<String> {
+    self.warnings.lock().expect("no panic in here").clone()
+  }
+
+  /// Say how far a run has come.
+  pub fn progress(&self, stage: Stage, done: usize, total: usize) {
+    if let Some(watcher) = &self.watcher {
+      watcher(Progress { stage, done, total });
+    }
   }
 
   /// The DAAP client-identity headers the real Android Music client sends on every
@@ -227,10 +251,7 @@ impl StoreClient {
     body: &[u8],
     mut req: reqwest::RequestBuilder,
   ) -> anyhow::Result<reqwest::RequestBuilder> {
-    let headers = self
-      .signer
-      .sign(method, url, body)
-      .with_context(|| format!("signing {method} {url}"))?;
+    let headers = self.signer.sign(method, url, body)?;
 
     for (k, v) in &headers {
       req = req.header(k.as_str(), v.as_str());
@@ -257,7 +278,8 @@ impl StoreClient {
     let daap_status = daap::find_u32(&nodes, "mstt").unwrap_or(200);
 
     if !status.is_success() || daap_status != 200 {
-      return Err(anyhow!(
+      return Err(fault!(
+        Rejected,
         "{what} pull: HTTP {status}, DAAP status {daap_status}\nserver said: {}",
         describe_error_body(&bytes)
       ));
@@ -328,7 +350,7 @@ impl StoreClient {
   /// The cloud library's tracks, the way the Android client reads them: a signed
   /// `GET /databases/<db>/items?meta=all`. Read-only.
   pub async fn items(&self) -> anyhow::Result<Vec<Node>> {
-    let url = format!("{}/databases/{}/items?meta=all", self.base, self.db);
+    let url = format!("{}/databases/{}/items?meta=all", self.base, DATABASE);
     self.read_pages("items", &url).await
   }
 
@@ -337,7 +359,7 @@ impl StoreClient {
   pub async fn playlists(&self) -> anyhow::Result<Vec<Node>> {
     let url = format!(
       "{}/databases/{}/containers?meta=daap.playlistsongs,dmap.parentcontainerid,com.apple.itunes.playlist-kind,com.apple.itunes.playlist-data&supportedFeatures=1",
-      self.base, self.db
+      self.base, DATABASE
     );
     self.read_pages("playlists", &url).await
   }
@@ -349,7 +371,7 @@ impl StoreClient {
         "playlists",
         &format!(
           "{}/databases/{}/containers?meta=all&supportedFeatures=1",
-          self.base, self.db
+          self.base, DATABASE
         ),
       )
       .await
@@ -385,7 +407,7 @@ impl StoreClient {
   pub async fn pins(&self) -> anyhow::Result<Vec<Node>> {
     let url = format!(
       "{}/databases/{}/pins?type=music&meta=all",
-      self.base, self.db
+      self.base, DATABASE
     );
     self.read("pins", &url, &[]).await
   }
@@ -394,32 +416,20 @@ impl StoreClient {
   pub async fn groups(&self, group_type: &str) -> anyhow::Result<Vec<Node>> {
     let url = format!(
       "{}/databases/{}/groups?groupType={}&meta=all",
-      self.base, self.db, group_type
+      self.base, DATABASE, group_type
     );
 
     self.read_pages(group_type, &url).await
   }
 
-  pub fn is_dry_run(&self) -> bool {
-    self.dry_run
-  }
-
-  pub fn signer(&self) -> &dyn RequestSigner {
-    self.signer.as_ref()
-  }
-
-  /// Send an edit body. In dry-run mode returns without signing or sending it. Fails unless the server reports success for the edit AND for every item.
+  /// Send an edit body. Fails unless the server reports success for the edit AND for every item.
   pub async fn send_edit(&self, body: &[u8]) -> anyhow::Result<Vec<Node>> {
     self.send("edit", body).await
   }
 
   /// The same for another of the library's commands, such as `cloud-add`.
   pub async fn send(&self, action: &str, body: &[u8]) -> anyhow::Result<Vec<Node>> {
-    let url = format!("{}/databases/{}/{action}", self.base, self.db);
-
-    if self.dry_run {
-      return Ok(vec![]);
-    }
+    let url = format!("{}/databases/{}/{action}", self.base, DATABASE);
 
     let req = self.daap_common(self.http.post(&url));
     let req = self
@@ -430,7 +440,8 @@ impl StoreClient {
     let status = resp.status();
     let bytes = resp.bytes().await?;
     if !status.is_success() {
-      return Err(anyhow!(
+      return Err(fault!(
+        Rejected,
         "edit HTTP {status}\nserver said: {}",
         describe_error_body(&bytes)
       ));
@@ -441,7 +452,8 @@ impl StoreClient {
     daap::statuses(&nodes, &mut statuses);
 
     if statuses.is_empty() || statuses.iter().any(|s| *s != 200) {
-      return Err(anyhow!(
+      return Err(fault!(
+        Rejected,
         "server did not accept the edit cleanly; reply was:\n{}",
         describe_error_body(&bytes)
       ));
@@ -453,21 +465,7 @@ impl StoreClient {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::auth::SignedHeaders;
   use crate::wire::daap::{container, tlv, u32_};
-
-  /// Fails the test if anything gets signed.
-  struct NeverSign;
-
-  impl RequestSigner for NeverSign {
-    fn name(&self) -> &'static str {
-      "never"
-    }
-
-    fn sign(&self, _: &str, _: &str, _: &[u8]) -> anyhow::Result<SignedHeaders> {
-      panic!("a dry run must not sign")
-    }
-  }
 
   fn listing(fields: &[u8]) -> Vec<Node> {
     daap::parse(&container("mlcl", &container("mlit", fields)))
@@ -508,7 +506,7 @@ mod tests {
       (7, "Song", "Artist")
     );
     assert!(t.has_audio && t.matched.is_none() && !t.has_custom_artwork());
-    assert_eq!(t.stars, "4.5 stars");
+    assert_eq!(t.stars, [90, 0, 0, 0]);
   }
 
   #[test]
@@ -518,11 +516,5 @@ mod tests {
     after.has_audio = true;
     assert!(after.is_still(&before));
     assert!(!before.is_still(&after));
-  }
-
-  #[tokio::test]
-  async fn dry_run_neither_signs_nor_sends() {
-    let client = StoreClient::new(DEFAULT_BASE.into(), 1, Box::new(NeverSign), true).unwrap();
-    assert!(client.send_edit(b"").await.unwrap().is_empty());
   }
 }

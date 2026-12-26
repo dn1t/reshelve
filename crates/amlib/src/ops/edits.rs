@@ -4,30 +4,34 @@
 //! records and sends them in batches. The whole plan is in the journal before the first request,
 //! so a run that stops for any reason can be resumed or taken back.
 
+use crate::edit::{Edit, Field, Restore, Value};
+use crate::error::fault;
 use crate::net::client::{StoreClient, Track, listed};
 use crate::ops::delete;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::ops::link;
-use crate::ops::playlists;
 use crate::ops::upload::album_artist;
-use crate::wire::body::{self, ChangeTracks, Field, Form, TrackEdit};
+use crate::plan::Stage;
+use crate::wire::body::{self, ChangeTracks, Form, Spec, TrackEdit};
 use crate::wire::daap::{self, Node};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How many songs an error message names.
 const SHOWN: usize = 40;
 
 /// The songs at one revision.
-pub struct Library {
+#[derive(Clone)]
+pub struct Listing {
   pub revision: u32,
-  pub items: Vec<Node>,
+  pub items: Arc<Vec<Node>>,
 }
 
-impl Library {
-  pub async fn read(cli: &StoreClient) -> Result<Library> {
+impl Listing {
+  pub async fn read(cli: &StoreClient) -> Result<Listing> {
     // The revision first: anything that changes from here on makes it move.
     let revision = cli.current_revision(0).await?;
     let items = cli.items().await?;
@@ -36,7 +40,10 @@ impl Library {
       "the server did not list all songs; nothing was sent"
     );
 
-    Ok(Library { revision, items })
+    Ok(Listing {
+      revision,
+      items: items.into(),
+    })
   }
 }
 
@@ -48,49 +55,6 @@ pub fn by_id(listing: &[Node]) -> HashMap<u32, &[Node]> {
     .collect()
 }
 
-/// The ids of the songs that fit every test, in the library's order. `FIELD=VALUE` is exact,
-/// `FIELD~TEXT` means contains (any case).
-pub fn matching(listing: &[Node], specs: &[String]) -> Result<Vec<u32>> {
-  let tests = specs
-    .iter()
-    .map(|s| filter(s))
-    .collect::<Result<Vec<_>>>()?;
-
-  Ok(
-    listed(listing)
-      .into_iter()
-      .filter(|row| tests.iter().all(|t| t(row)))
-      .filter_map(|row| daap::find_u32(row, "miid"))
-      .collect(),
-  )
-}
-
-/// What to do to the chosen songs.
-#[derive(Clone, Debug, Default)]
-pub struct Edit {
-  /// Field names and values, as `Field::encode` takes them.
-  pub set: Vec<(String, String)>,
-  pub replace: Option<Replace>,
-  /// Number the songs 1, 2, 3 … in the order given, and set the track count.
-  pub number_tracks: bool,
-  pub restore: Option<Restore>,
-}
-
-/// Replace a piece of text in a text field.
-#[derive(Clone, Debug)]
-pub struct Replace {
-  pub field: String,
-  pub old: String,
-  pub new: String,
-}
-
-/// Put fields back to what they were in a snapshot folder.
-#[derive(Clone, Debug)]
-pub struct Restore {
-  pub dir: PathBuf,
-  pub fields: Vec<String>,
-}
-
 /// What an edit comes to. Nothing has been sent.
 #[derive(Debug)]
 pub struct Plan {
@@ -100,10 +64,10 @@ pub struct Plan {
 }
 
 /// A field and the bytes for its codes: its own first, then perhaps its sort form.
-type Values = Vec<(&'static Field, Vec<(&'static str, Vec<u8>)>)>;
+type Values = Vec<(&'static Spec, Vec<(&'static str, Vec<u8>)>)>;
 
 /// The changes of a field, and with stars the mark that says who gave them.
-pub fn with_status(row: &[Node], field: &Field, mut changes: Vec<Change>) -> Vec<Change> {
+pub fn with_status(row: &[Node], field: &Spec, mut changes: Vec<Change>) -> Vec<Change> {
   let Some(new) = changes.first().and_then(|c| c.new.clone()) else {
     return changes;
   };
@@ -125,62 +89,36 @@ pub fn with_status(row: &[Node], field: &Field, mut changes: Vec<Change>) -> Vec
   changes
 }
 
-fn wanted_values(set: &[(String, String)]) -> Result<Values> {
+fn wanted_values(set: &[(Field, Value)]) -> Result<Values> {
   let mut out: Values = Vec::new();
 
-  for (name, value) in set {
-    let field = Field::named(name)?;
+  for (field, value) in set {
     ensure!(
-      !out.iter().any(|(f, _)| f.name == field.name),
-      "{name} is given twice"
+      !out.iter().any(|(f, _)| f.name == field.name()),
+      fault!(Invalid, "{field} is given twice")
     );
-    out.push((field, vec![(field.code, field.encode(value)?)]));
+    out.push((
+      field.spec(),
+      vec![(field.spec().code, value.encode(*field)?)],
+    ));
   }
 
   Ok(out)
 }
 
-/// The test a `matching` spec makes on a song.
-#[allow(clippy::type_complexity)]
-fn filter(spec: &str) -> Result<Box<dyn Fn(&[Node]) -> bool>> {
-  let at = spec
-    .find(['=', '~'])
-    .ok_or_else(|| anyhow!("a filter is FIELD=VALUE or FIELD~TEXT, not {spec:?}"))?;
-  let (field, value) = (Field::named(&spec[..at])?, &spec[at + 1..]);
-
-  if spec.as_bytes()[at] == b'=' {
-    let want = field.encode(value)?;
-    return Ok(Box::new(move |row| {
-      same(&history::now(row, field.code), &want)
-    }));
-  }
-
-  ensure!(
-    field.form == Form::Text && !value.is_empty(),
-    "FIELD~TEXT needs a text field and some text: {spec:?}"
-  );
-  let want = value.to_lowercase();
-
-  Ok(Box::new(move |row| {
-    String::from_utf8_lossy(&history::now(row, field.code))
-      .to_lowercase()
-      .contains(&want)
-  }))
-}
-
 /// The songs meant, in order.
 fn chosen<'a>(ids: &[u32], listing: &'a [Node]) -> Result<Vec<(u32, &'a [Node])>> {
-  ensure!(!ids.is_empty(), "which songs?");
+  ensure!(!ids.is_empty(), fault!(Invalid, "which songs?"));
   let rows = by_id(listing);
   let mut seen = HashSet::new();
 
   ids
     .iter()
     .map(|&id| {
-      ensure!(seen.insert(id), "song {id} is given twice");
+      ensure!(seen.insert(id), fault!(Invalid, "song {id} is given twice"));
       let row = rows
         .get(&id)
-        .ok_or_else(|| anyhow!("track {id} is not in this library"))?;
+        .ok_or_else(|| fault!(NotFound, "track {id} is not in this library"))?;
 
       Ok((id, *row))
     })
@@ -188,29 +126,27 @@ fn chosen<'a>(ids: &[u32], listing: &'a [Node]) -> Result<Vec<(u32, &'a [Node])>
 }
 
 /// The values from a snapshot, for the songs that are still the same ones.
-fn from_snapshot(restore: &Restore) -> Result<impl Fn(u32, &[Node]) -> Result<Values>> {
-  let old = load(&restore.dir, "items.dmap")?;
-  let fields = restore
-    .fields
-    .iter()
-    .map(|f| Field::named(f))
-    .collect::<Result<Vec<_>>>()?;
-  let rows: HashMap<u32, Vec<Node>> = by_id(&old)
+fn from_snapshot(restore: &Restore) -> impl Fn(u32, &[Node]) -> Result<Values> + use<> {
+  let old = restore.from.items();
+  let fields: Vec<&'static Spec> = restore.fields.iter().map(|f| f.spec()).collect();
+  let rows: HashMap<u32, Vec<Node>> = by_id(old)
     .into_iter()
     .map(|(id, row)| (id, row.to_vec()))
     .collect();
-  let dir = restore.dir.display().to_string();
 
-  Ok(move |id: u32, now: &[Node]| {
+  move |id: u32, now: &[Node]| {
     let old = rows
       .get(&id)
-      .ok_or_else(|| anyhow!("song {id} is not in the snapshot {dir}"))?;
+      .ok_or_else(|| fault!(NotFound, "song {id} is not in the snapshot"))?;
 
     for (code, what) in [("mper", "identity"), ("astm", "length")] {
       let (a, b) = (history::now(old, code), history::now(now, code));
       ensure!(
         a.is_empty() || b.is_empty() || a == b,
-        "song {id} has another {what} than in the snapshot, so it may not be the same song"
+        fault!(
+          Invalid,
+          "song {id} has another {what} than in the snapshot, so it may not be the same song"
+        )
       );
     }
 
@@ -235,42 +171,43 @@ fn from_snapshot(restore: &Restore) -> Result<impl Fn(u32, &[Node]) -> Result<Va
         })
         .collect(),
     )
-  })
+  }
 }
 
 /// Work out what an edit of these songs would change. Offline.
-pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
+pub fn plan(lib: &Listing, ids: &[u32], edit: &Edit) -> Result<Plan> {
   let set = wanted_values(&edit.set)?;
-  ensure!(
-    !set.is_empty() || edit.replace.is_some() || edit.restore.is_some() || edit.number_tracks,
-    "nothing to edit"
-  );
+  let mut replace: Vec<(&'static Spec, &str, &str)> = Vec::new();
 
-  let replace = match &edit.replace {
-    Some(r) => {
-      let field = Field::named(&r.field)?;
-      ensure!(
-        field.form == Form::Text,
+  for r in &edit.replace {
+    let field = r.field.spec();
+    ensure!(
+      field.form == Form::Text,
+      fault!(
+        Invalid,
         "replacing works on text fields, not {}",
         field.name
-      );
-      ensure!(!r.old.is_empty(), "replacing needs some text to look for");
-      ensure!(
-        !set.iter().any(|(f, _)| f.name == field.name),
-        "{} is given twice",
-        field.name
-      );
+      )
+    );
+    ensure!(
+      !r.old.is_empty(),
+      fault!(Invalid, "replacing needs some text to look for")
+    );
+    ensure!(
+      !set.iter().any(|(f, _)| f.name == field.name)
+        && !replace.iter().any(|(f, ..)| f.name == field.name),
+      fault!(Invalid, "{} is given twice", field.name)
+    );
 
-      Some((field, &r.old, &r.new))
-    }
-    None => None,
-  };
-  let clash = |(f, _): &(&Field, Vec<_>)| ["trackNumber", "trackCount"].contains(&f.name);
+    replace.push((field, &r.old, &r.new));
+  }
+
+  let clash = |(f, _): &(&Spec, Vec<_>)| ["trackNumber", "trackCount"].contains(&f.name);
   ensure!(
     !edit.number_tracks || !set.iter().any(clash),
-    "numbering sets trackNumber and trackCount itself"
+    fault!(Invalid, "numbering sets trackNumber and trackCount itself")
   );
-  let restore = edit.restore.as_ref().map(from_snapshot).transpose()?;
+  let restore = edit.restore.as_ref().map(from_snapshot);
 
   let mut songs = chosen(ids, &lib.items)?;
   let picked: HashSet<u32> = songs.iter().map(|s| s.0).collect();
@@ -284,7 +221,10 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
       .map(|(_, row)| on(row))
       .filter(|a| !a.is_empty())
       .collect();
-    ensure!(!albums.is_empty(), "these songs are on no album");
+    ensure!(
+      !albums.is_empty(),
+      fault!(Invalid, "these songs are on no album")
+    );
 
     let mut more: Vec<_> = by_id(&lib.items)
       .into_iter()
@@ -348,12 +288,17 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
       values.retain(|(f, _)| f.name == "albumStars"); // here only for its album
     }
 
-    if let Some((field, old, new)) = replace {
-      let now = String::from_utf8(history::now(row, field.code))
-        .map_err(|_| anyhow!("{} of song {song} is not readable text", field.name))?;
+    for (field, old, new) in &replace {
+      let now = String::from_utf8(history::now(row, field.code)).map_err(|_| {
+        fault!(
+          Invalid,
+          "{} of song {song} is not readable text",
+          field.name
+        )
+      })?;
       values.push((
         field,
-        vec![(field.code, now.replace(old.as_str(), new).into_bytes())],
+        vec![(field.code, now.replace(old, new).into_bytes())],
       ));
     }
 
@@ -362,10 +307,10 @@ pub fn plan(lib: &Library, ids: &[u32], edit: &Edit) -> Result<Plan> {
       let n = |n: usize| {
         u16::try_from(n)
           .map(|n| n.to_be_bytes().to_vec())
-          .context("too many tracks to number")
+          .map_err(|_| fault!(Invalid, "too many tracks to number"))
       };
       for (name, v) in [("trackNumber", n(i + 1)?), ("trackCount", n(picked.len())?)] {
-        let field = Field::named(name)?;
+        let field = Spec::named(name)?;
         values.push((field, vec![(field.code, v)]));
       }
     }
@@ -410,7 +355,10 @@ fn entries_for(song: u32, row: &[Node], values: &Values) -> Result<Vec<Entry>> {
     if e.changes_something() {
       ensure!(
         field.name != "title" || !v[0].1.is_empty(),
-        "song {song} {title:?} would be left without a title"
+        fault!(
+          Invalid,
+          "song {song} {title:?} would be left without a title"
+        )
       );
       out.push(e);
     }
@@ -454,12 +402,13 @@ fn guard_names(listing: &[Node], entries: &[Entry], allow_link: bool) -> Result<
     return Ok(());
   };
 
-  bail!(
+  bail!(fault!(
+    Refused,
     "new names for {} song(s), first {} {}, could make Apple link them to an album of its catalog, which cannot be taken away again: they are uploads without a cover of their own. Give them a cover first. Nothing was sent",
     songs.len(),
     first.song,
     first.title
-  )
+  ))
 }
 
 /// How to send.
@@ -475,27 +424,6 @@ pub struct Sending {
   pub max_requests: Option<usize>,
   /// Send new names even where Apple may link the songs to its catalog because of them.
   pub allow_link: bool,
-}
-
-impl Sending {
-  pub fn new(history: PathBuf) -> Sending {
-    Sending {
-      history,
-      batch: 25,
-      pause: Duration::from_secs(2),
-      max_requests: None,
-      allow_link: false,
-    }
-  }
-}
-
-/// How a run went.
-#[derive(Debug, Default)]
-pub struct Sent {
-  /// The run's name in the history; None if there was nothing to do.
-  pub run: Option<String>,
-  /// Songs not sent because of `max_requests`.
-  pub songs_left: usize,
 }
 
 fn change_tracks(revision: u32, edits: Vec<TrackEdit>) -> Result<Vec<u8>> {
@@ -551,22 +479,21 @@ fn track_edit(entries: &[Entry], places: &[usize]) -> TrackEdit {
 
 /// Record field changes, send them, then compare the library with what was sent.
 /// `run` is the run to record it in; without one a new one is begun. `Sending::max_requests` holds
-/// only for a run of its own.
+/// only for a run of its own. Returns how many songs it left for later.
 pub async fn apply(
   cli: &StoreClient,
   how: &Sending,
-  lib: &Library,
+  lib: &Listing,
   entries: Vec<Entry>,
   run: Option<&mut Run>,
-) -> Result<Sent> {
+) -> Result<usize> {
   if entries.is_empty() {
-    return Ok(Sent::default());
+    return Ok(0);
   }
 
-  ensure!(how.batch > 0, "a request needs at least one song");
   ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
+    how.batch > 0,
+    fault!(Invalid, "a request needs at least one song")
   );
 
   if run.is_none() {
@@ -616,12 +543,7 @@ pub async fn apply(
     link::report(cli, before, &songs, None).await;
   }
 
-  let songs_left = sent.with_context(|| format!("run {}", run.id))?;
-
-  Ok(Sent {
-    run: Some(run.id.clone()),
-    songs_left,
-  })
+  sent
 }
 
 /// Send these entries of the run in batches, and check them all against the library. Returns how
@@ -641,6 +563,7 @@ async fn send(
     .collect();
   let batches: Vec<&[Vec<usize>]> = songs.chunks(how.batch).collect();
   let mut sent: Vec<usize> = Vec::new();
+  cli.progress(Stage::Editing, 0, songs.len());
 
   for (n, batch) in batches.iter().enumerate() {
     if most.is_some_and(|m| n >= m) {
@@ -660,7 +583,10 @@ async fn send(
 
     ensure!(
       current == revision,
-      "the library was changed elsewhere meanwhile (revision {revision} -> {current}), so nothing more was sent"
+      fault!(
+        Changed,
+        "the library was changed elsewhere meanwhile (revision {revision} -> {current}), so nothing more was sent"
+      )
     );
 
     let places: Vec<usize> = batch.iter().flatten().copied().collect();
@@ -678,6 +604,12 @@ async fn send(
       }
     };
 
+    cli.progress(
+      Stage::Editing,
+      (n * how.batch + batch.len()).min(songs.len()),
+      songs.len(),
+    );
+
     let next = daap::find_u32(&reply, "musr").unwrap_or(0);
     let jumped = !run.linking && next != revision + 1;
 
@@ -693,7 +625,10 @@ async fn send(
       sent.clear();
       ensure!(
         !jumped,
-        "something else changed the library at the same moment (revision {revision} -> {next}), so it stopped here"
+        fault!(
+          Changed,
+          "something else changed the library at the same moment (revision {revision} -> {next}), so it stopped here"
+        )
       );
     }
 
@@ -758,12 +693,13 @@ async fn check(cli: &StoreClient, run: &mut Run, places: &[usize]) -> Result<()>
       String::new()
     };
 
-    bail!(
+    bail!(fault!(
+      Unverified,
       "the library is not as the edit should leave it ({} of {} change(s) show):\n  {}{more}",
       places.len() - wrong.len(),
       places.len(),
       wrong[..wrong.len().min(SHOWN)].join("\n  ")
-    );
+    ));
   }
 
   Ok(())
@@ -774,6 +710,11 @@ async fn check(cli: &StoreClient, run: &mut Run, places: &[usize]) -> Result<()>
 pub struct Left {
   pub entry: Entry,
   pub why: String,
+}
+
+/// Whether a run only changes fields, so that it can be resumed.
+pub fn resumable(entries: &[Entry]) -> bool {
+  entries.iter().all(|e| Spec::named(&e.what).is_ok())
 }
 
 /// What is still to do in a run.
@@ -788,10 +729,13 @@ pub struct Pending {
 
 /// Sort a run's entries by what the library shows: what has its new value already is done, what
 /// still has its old one is to be sent, and anything else was changed since and stays. Offline.
-pub fn pending(lib: &Library, entries: &[Entry]) -> Result<Pending> {
+pub fn pending(lib: &Listing, entries: &[Entry]) -> Result<Pending> {
   ensure!(
-    entries.iter().all(|e| Field::named(&e.what).is_ok()),
-    "only runs that change fields of songs can be resumed"
+    resumable(entries),
+    fault!(
+      Invalid,
+      "only runs that change fields of songs can be resumed"
+    )
   );
 
   let rows = by_id(&lib.items);
@@ -830,43 +774,38 @@ pub fn pending(lib: &Library, entries: &[Entry]) -> Result<Pending> {
   Ok(out)
 }
 
-/// Go on with a run that was stopped or broke off. The second value is what was left alone.
-pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<(Sent, Vec<Left>)> {
-  ensure!(how.batch > 0, "a request needs at least one song");
+/// Go on with a run that was stopped or broke off. What was changed since is left alone. Returns how
+/// many songs were left for later.
+pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<usize> {
   ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
+    how.batch > 0,
+    fault!(Invalid, "a request needs at least one song")
   );
   let (id, entries) = history::load(&how.history, id)?;
   delete::refuse(&id, &entries)?;
   ensure!(
     !link::is_link(&how.history, &id),
-    "run {id} links songs to an album; `Linker::resume` goes on with it"
+    fault!(
+      Invalid,
+      "run {id} links songs to an album; it is resumed another way"
+    )
   );
 
-  let lib = Library::read(cli).await?;
-  let Pending { todo, done, left } = pending(&lib, &entries)?;
+  let lib = Listing::read(cli).await?;
+  let Pending { todo, done, .. } = pending(&lib, &entries)?;
 
   let planned: Vec<Entry> = todo.iter().map(|i| entries[*i].clone()).collect();
   guard_names(&lib.items, &planned, how.allow_link)?;
 
   let mut run = Run::reopen(&how.history, &id, entries)?;
+  cli.began(&id);
   run.mark(&done, "confirmed")?;
 
-  let songs_left = if todo.is_empty() {
-    0
-  } else {
-    send(cli, how, how.max_requests, &mut run, todo, lib.revision)
-      .await
-      .with_context(|| format!("run {id}"))?
-  };
+  if todo.is_empty() {
+    return Ok(0);
+  }
 
-  let sent = Sent {
-    run: Some(id),
-    songs_left,
-  };
-
-  Ok((sent, left))
+  send(cli, how, how.max_requests, &mut run, todo, lib.revision).await
 }
 
 /// What taking back writes of a run comes to.
@@ -879,10 +818,13 @@ pub struct Undo {
 
 /// Work out how to take back these writes of run `id`, as `history::load` gives them. What someone
 /// changed since is left alone unless `force`. Field changes only. Offline.
-pub fn undo(lib: &Library, id: &str, chosen: &[Entry], force: bool) -> Result<Undo> {
+pub fn undo(lib: &Listing, id: &str, chosen: &[Entry], force: bool) -> Result<Undo> {
   ensure!(
     !chosen.iter().any(|e| e.what == history::UPLOAD),
-    "an upload cannot be undone here: that means deleting the song for good"
+    fault!(
+      Invalid,
+      "an upload cannot be undone here: that means deleting the song for good"
+    )
   );
 
   delete::refuse(id, chosen)?;
@@ -907,7 +849,7 @@ pub fn undo(lib: &Library, id: &str, chosen: &[Entry], force: bool) -> Result<Un
       })
     };
 
-    if Field::named(&e.what).is_err() {
+    if Spec::named(&e.what).is_err() {
       leave("only changes to fields can be undone so far".into());
       continue;
     }
@@ -937,30 +879,9 @@ pub fn undo(lib: &Library, id: &str, chosen: &[Entry], force: bool) -> Result<Un
   Ok(out)
 }
 
-/// A listing saved in a snapshot folder.
-pub fn load(dir: &Path, file: &str) -> Result<Vec<Node>> {
-  let path = dir.join(file);
-  let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-  let nodes = daap::parse(&bytes);
-
-  ensure!(
-    !listed(&nodes).is_empty() || daap::find_u32(&nodes, "mtco") == Some(0),
-    "{} is not a listing",
-    path.display()
-  );
-  ensure!(
-    file != "items.dmap" || listed(&nodes).len() as u64 >= daap::find_u64(&nodes, "mtco"),
-    "{} is cut short",
-    path.display()
-  );
-
-  Ok(nodes)
-}
-
-/// Every difference between two snapshot folders, songs and playlists, one line each. Offline.
-pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
-  let (a, b) = (load(old, "items.dmap")?, load(new, "items.dmap")?);
-  let (rows, now) = (by_id(&a), by_id(&b));
+/// Every difference between two listings of songs, one line each. Offline.
+pub fn compare(a: &[Node], b: &[Node]) -> Vec<String> {
+  let (rows, now) = (by_id(a), by_id(b));
   let title = |row: &[Node]| {
     let text = |code| daap::find_str(row, code).unwrap_or_default();
     format!("{} — {}", text("minm"), text("asar"))
@@ -968,7 +889,7 @@ pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
 
   let mut out = Vec::new();
 
-  for row in listed(&a) {
+  for row in listed(a) {
     let id = daap::find_u32(row, "miid").unwrap_or(0);
     let Some(then) = now.get(&id) else {
       out.push(format!("gone: {id} {}", title(row)));
@@ -1000,19 +921,14 @@ pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
     }
   }
 
-  for row in listed(&b) {
+  for row in listed(b) {
     let id = daap::find_u32(row, "miid").unwrap_or(0);
     if !rows.contains_key(&id) {
       out.push(format!("new: {id} {}", title(row)));
     }
   }
 
-  out.extend(playlists::compare(
-    &load(old, "playlists.dmap")?,
-    &load(new, "playlists.dmap")?,
-  )?);
-
-  Ok(out)
+  out
 }
 
 fn called(code: &str) -> String {
@@ -1066,24 +982,17 @@ mod tests {
     }
   }
 
-  fn library() -> Library {
-    Library {
+  fn library() -> Listing {
+    Listing {
       revision: 4,
-      items: vec![song(1, "one", "A"), song(2, "two", "A")],
-    }
-  }
-
-  fn set(field: &str, value: &str) -> Edit {
-    Edit {
-      set: vec![(field.into(), value.into())],
-      ..Edit::default()
+      items: vec![song(1, "one", "A"), song(2, "two", "A")].into(),
     }
   }
 
   #[test]
   fn plans_only_what_would_change() {
     let lib = library();
-    let plan = plan(&lib, &[1, 2], &set("title", "one")).unwrap();
+    let plan = plan(&lib, &[1, 2], &Edit::new().set(Field::Title, "one")).unwrap();
 
     assert_eq!(plan.entries.len(), 1);
     assert_eq!(plan.entries[0].song, 2);
@@ -1092,10 +1001,7 @@ mod tests {
 
   #[test]
   fn numbers_tracks_in_the_order_given() {
-    let edit = Edit {
-      number_tracks: true,
-      ..Edit::default()
-    };
+    let edit = Edit::new().number_tracks();
 
     let entries = plan(&library(), &[2, 1], &edit).unwrap().entries;
     let numbers: Vec<_> = entries
@@ -1109,18 +1015,11 @@ mod tests {
   }
 
   #[test]
-  fn finds_songs_by_their_fields() {
-    let lib = library();
-
-    assert_eq!(matching(&lib.items, &["title~W".into()]).unwrap(), [2]);
-    assert_eq!(matching(&lib.items, &["album=A".into()]).unwrap(), [1, 2]);
-    assert!(matching(&lib.items, &["title".into()]).is_err());
-  }
-
-  #[test]
   fn new_names_for_uploads_without_a_cover_are_stopped() {
     let lib = library();
-    let entries = plan(&lib, &[1], &set("album", "B")).unwrap().entries;
+    let entries = plan(&lib, &[1], &Edit::new().set(Field::Album, "B"))
+      .unwrap()
+      .entries;
 
     assert_eq!(at_risk(&lib.items, &entries).len(), 1);
     assert!(guard_names(&lib.items, &entries, false).is_err());
@@ -1129,12 +1028,12 @@ mod tests {
 
   #[test]
   fn undo_puts_the_old_value_back() {
-    let entries = plan(&library(), &[1], &set("title", "uno"))
+    let entries = plan(&library(), &[1], &Edit::new().set(Field::Title, "uno"))
       .unwrap()
       .entries;
-    let after = Library {
+    let after = Listing {
       revision: 5,
-      items: vec![song(1, "uno", "A")],
+      items: vec![song(1, "uno", "A")].into(),
     };
 
     let undo = undo(&after, "20261226-000000", &entries, false).unwrap();

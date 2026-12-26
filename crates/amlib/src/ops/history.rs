@@ -5,20 +5,23 @@
 //! for each number the last line counts. `<history>/covers/` keeps a copy of every image sent,
 //! because the library has no known way to fetch a custom cover back. All of it is account data.
 
+use crate::edit::{self, Field};
+use crate::error::fault;
 use crate::net::client::StoreClient;
 use crate::ops::marks;
 use crate::ops::playlists;
 use crate::wire::body;
 use crate::wire::daap::{self, Node};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const COVER: &str = "cover";
 pub const UPLOAD: &str = "upload";
+/// A cover, and the name and description of a playlist.
+const TEXTS: [&str; 3] = ["aeCT", "minm", "aepd"];
 
 /// One code of one song. Bytes as the library lists them; a code it does not list is empty.
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +212,27 @@ impl Entry {
     }
   }
 
+  /// The main change, before and after, as a person would read it. What is not set is empty.
+  pub fn words(&self) -> (String, String) {
+    let Some(c) = self.changes.first().filter(|c| c.new.is_some()) else {
+      return Default::default();
+    };
+
+    let field = self.what.parse::<Field>().ok();
+    let words = |bytes: &[u8]| match field {
+      // Names and the like, which `shown` puts in quotes.
+      None if TEXTS.contains(&c.code.as_str()) => String::from_utf8_lossy(bytes).into_owned(),
+      Some(field) => edit::Value::decode(field, bytes).to_string(),
+      // Elsewhere "not set" can have a name, such as "private".
+      None => match shown(&c.code, bytes) {
+        nothing if nothing == "(empty)" => String::new(),
+        words => words,
+      },
+    };
+
+    (words(&c.old), words(c.new.as_deref().unwrap_or_default()))
+  }
+
   fn to_json(&self) -> Value {
     let hex = |b: &Option<Vec<u8>>| b.as_ref().map(|b| daap::hex(b));
 
@@ -351,7 +375,7 @@ impl Run {
         }
       })
       .find(|id| !root.join(id).exists())
-      .ok_or_else(|| anyhow!("no free name for this run in {}", root.display()))?;
+      .ok_or_else(|| fault!(Storage, "no free name for this run in {}", root.display()))?;
 
     let dir = root.join(&id);
     cli
@@ -363,6 +387,8 @@ impl Run {
       .append(true)
       .create_new(true)
       .open(dir.join("journal.jsonl"))?;
+
+    cli.began(&id);
 
     Ok(Run {
       root: root.into(),
@@ -492,18 +518,25 @@ pub fn load(root: &Path, spec: &str) -> Result<(String, Vec<Entry>)> {
   let (id, n) = match spec.split_once(':') {
     Some((id, n)) => (
       id,
-      Some(n.parse::<usize>().context("RUN:N needs a number")?),
+      Some(
+        n.parse::<usize>()
+          .map_err(|_| fault!(Invalid, "{n:?} is not the number of a write"))?,
+      ),
     ),
     None => (spec, None),
   };
 
   if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-    bail!("{id:?} is not the name of a run");
+    bail!(fault!(Invalid, "{id:?} is not the name of a run"));
   }
 
   let path = root.join(id).join("journal.jsonl");
+  ensure!(
+    path.is_file(),
+    fault!(NotFound, "there is no run {id} in {}", root.display())
+  );
   let text =
-    std::fs::read_to_string(&path).with_context(|| format!("no run {id} in {}", root.display()))?;
+    std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
 
   let mut entries: Vec<Entry> = Vec::new();
   let mut places: BTreeMap<usize, usize> = BTreeMap::new();
@@ -519,7 +552,12 @@ pub fn load(root: &Path, spec: &str) -> Result<(String, Vec<Entry>)> {
       if i + 1 == lines.len() && !text.ends_with('\n') {
         continue;
       }
-      bail!("line {} of {} is damaged", i + 1, path.display());
+      bail!(fault!(
+        Storage,
+        "line {} of {} is damaged",
+        i + 1,
+        path.display()
+      ));
     };
 
     match places.get(&e.n) {
@@ -534,7 +572,7 @@ pub fn load(root: &Path, spec: &str) -> Result<(String, Vec<Entry>)> {
   if let Some(n) = n {
     entries.retain(|e| e.n == n);
     if entries.is_empty() {
-      bail!("run {id} has no write {n}");
+      bail!(fault!(NotFound, "run {id} has no write {n}"));
     }
   }
 
@@ -575,32 +613,6 @@ pub fn runs(root: &Path) -> Vec<(String, Result<Vec<Entry>>)> {
       (id, entries)
     })
     .collect()
-}
-
-/// One line about the write, for a listing.
-impl fmt::Display for Entry {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let how = match self.changes.first() {
-      Some(c) => format!(
-        ": {} -> {}",
-        shown(&c.code, &c.old),
-        shown(&c.code, c.new.as_deref().unwrap_or_default())
-      ),
-      None => String::new(),
-    };
-
-    let undoes = self
-      .undoes
-      .as_ref()
-      .map(|u| format!(", undoes {u}"))
-      .unwrap_or_default();
-
-    write!(
-      f,
-      "{}. {} {} {}{how}  [{}{undoes}]",
-      self.n, self.song, self.title, self.what, self.state
-    )
-  }
 }
 
 #[cfg(test)]

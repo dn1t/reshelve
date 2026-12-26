@@ -11,15 +11,21 @@
 //! A change of the songs carries the WHOLE new list, so a list built on an old copy would throw out
 //! what another device added. Hence: read, check that the revision has not moved, send, read back.
 
+use crate::error::fault;
+use crate::library::{PlaylistId, SongId};
 use crate::net::client::{StoreClient, listed};
 use crate::net::courier::{Courier, Image};
+use crate::ops::edits::Listing;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
+use crate::plan::Stage;
+use crate::playlist::{DrawnCover, Playlist, PlaylistKind};
 use crate::wire::body;
 use crate::wire::daap::{self, Node, container, tlv, u8_, u32_};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 const ORDINARY: u8 = 1;
 const SMART: u8 = 2;
@@ -65,49 +71,25 @@ fn all_fields() -> impl Iterator<Item = (&'static str, &'static str)> {
 const CREATED: &str = "playlist created";
 const DELETED: &str = "playlist deleted";
 
-/// One playlist or folder, for a listing.
-#[derive(Debug)]
-pub struct Info {
-  pub id: u32,
-  pub name: String,
-  pub kind: Kind,
-  /// The folder it is in; 0 at the top level.
-  pub folder: u32,
-  /// The songs, in order; empty for a smart playlist, whose rules decide them.
-  pub songs: Vec<u32>,
-  pub public: bool,
-  pub editable: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind {
-  Ordinary,
-  Smart,
-  Genius,
-  Folder,
-  /// Added from Apple Music; the library holds only a link, no name or songs.
-  Added,
-  Special(u8),
-}
-
 /// Every playlist and folder in a listing.
-pub fn list(nodes: &[Node]) -> Result<Vec<Info>> {
+pub fn list(nodes: &[Node]) -> Result<Vec<Playlist>> {
   Ok(
     List::all(nodes)?
       .into_iter()
-      .map(|l| Info {
-        id: l.id,
+      .map(|l| Playlist {
+        id: PlaylistId(l.id),
         name: l.name(),
+        description: String::from_utf8_lossy(&l.get("aepd")).into_owned(),
         kind: match l.kind {
-          ORDINARY => Kind::Ordinary,
-          SMART => Kind::Smart,
-          GENIUS => Kind::Genius,
-          FOLDER => Kind::Folder,
-          7 => Kind::Added,
-          k => Kind::Special(k),
+          ORDINARY => PlaylistKind::Ordinary,
+          SMART => PlaylistKind::Smart,
+          GENIUS => PlaylistKind::Genius,
+          FOLDER => PlaylistKind::Folder,
+          7 => PlaylistKind::Added,
+          k => PlaylistKind::Special(k),
         },
-        folder: l.folder(),
-        songs: l.songs(),
+        folder: Some(l.folder()).filter(|f| *f != 0).map(PlaylistId),
+        songs: l.songs().into_iter().map(SongId).collect(),
         public: l.public(),
         editable: l.own,
       })
@@ -153,13 +135,13 @@ pub enum Action {
   },
   /// Move into a folder; 0 is the top level.
   MoveInto(u32, u32),
-  /// Set the day the playlist was made: `2013-11-21`.
-  SetCreated(u32, String),
+  /// Set when the playlist was made.
+  SetCreated(u32, SystemTime),
   /// Sort by a column, as Apple numbers them; 8 is the order the songs were put in.
   SortBy(u32, u8),
   SortReversed(u32, bool),
-  /// Draw the cover in a style (1 to 9) and own colors: `7:101010,FFD400,FF6A00,202020,FFFFFF`.
-  DrawCover(u32, String),
+  /// Draw the cover in a style and own colors.
+  DrawCover(u32, DrawnCover),
   /// Use a picture as the cover.
   SetPhoto(u32, Image),
   /// Take a photo off; the server draws a cover of its own.
@@ -413,7 +395,7 @@ fn title_contains(text: &str) -> Result<Vec<u8>> {
   let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
   ensure!(
     !text.is_empty() && text.len() <= 510,
-    "a rule needs 1 to 255 characters"
+    fault!(Invalid, "a rule needs 1 to 255 characters")
   );
   let mut filter = vec![0u8; TEXT_AT];
   filter[..12].copy_from_slice(b"SLst\0\x01\0\x01\0\0\0\x01"); // 1 rule
@@ -548,24 +530,13 @@ fn words(code: &str, bytes: &[u8]) -> String {
 struct Library {
   revision: u32,
   lists: Vec<List>,
-  items: Vec<Node>,
+  items: Arc<Vec<Node>>,
   titles: BTreeMap<u32, String>,
 }
 
 impl Library {
-  async fn read(cli: &StoreClient) -> Result<Library> {
-    // The revision first: anything that changes from here on makes it move.
-    let revision = cli.current_revision(0).await?;
-    let lists = List::all(&cli.playlists().await?)?;
-    let items = cli.items().await?;
-    let songs = listed(&items);
-
-    ensure!(
-      songs.len() as u64 >= daap::find_u64(&items, "mtco"),
-      "the server did not list all songs; nothing was sent"
-    );
-
-    let titles = songs
+  fn new(lib: &Listing, lists: &[Node]) -> Result<Library> {
+    let titles = listed(&lib.items)
       .iter()
       .filter_map(|s| {
         Some((
@@ -576,9 +547,9 @@ impl Library {
       .collect();
 
     Ok(Library {
-      revision,
-      lists,
-      items,
+      revision: lib.revision,
+      lists: List::all(lists)?,
+      items: lib.items.clone(),
       titles,
     })
   }
@@ -588,14 +559,20 @@ impl Library {
   }
 
   fn editable(&self, id: u32) -> Result<&List> {
-    let l = self
-      .find(id)
-      .ok_or_else(|| anyhow!("there is no playlist {id}; list the playlists to see them"))?;
+    let l = self.find(id).ok_or_else(|| {
+      fault!(
+        NotFound,
+        "there is no playlist {id}; list the playlists to see them"
+      )
+    })?;
     ensure!(
       l.own,
-      "{:?} is a special playlist (kind {}), which is left alone",
-      l.name(),
-      l.kind
+      fault!(
+        Invalid,
+        "{:?} is a special playlist (kind {}), which is left alone",
+        l.name(),
+        l.kind
+      )
     );
 
     Ok(l)
@@ -632,8 +609,11 @@ impl Library {
     let l = self.editable(id)?;
     ensure!(
       l.kind != GENIUS,
-      "{:?} is a Genius playlist, which is not deleted, as Apple would not make it again; delete it in Music",
-      l.name()
+      fault!(
+        Invalid,
+        "{:?} is a Genius playlist, which is not deleted, as Apple would not make it again; delete it in Music",
+        l.name()
+      )
     );
     let inside: Vec<String> = self
       .lists
@@ -643,9 +623,12 @@ impl Library {
       .collect();
     ensure!(
       inside.is_empty(),
-      "the folder {:?} is not empty: {}. What happens to them is not known, so move or delete them first",
-      l.name(),
-      inside.join(", ")
+      fault!(
+        Invalid,
+        "the folder {:?} is not empty: {}. What happens to them is not known, so move or delete them first",
+        l.name(),
+        inside.join(", ")
+      )
     );
 
     Ok(l)
@@ -654,7 +637,7 @@ impl Library {
   fn check_folder(&self, id: u32) -> Result<()> {
     ensure!(
       id == 0 || self.editable(id)?.kind == FOLDER,
-      "{id} is not a folder"
+      fault!(Invalid, "{id} is not a folder")
     );
     Ok(())
   }
@@ -665,9 +648,9 @@ impl Library {
     for s in songs {
       ensure!(
         self.titles.contains_key(s),
-        "song {s} is not in this library"
+        fault!(NotFound, "song {s} is not in this library")
       );
-      ensure!(seen.insert(s), "song {s} is given twice");
+      ensure!(seen.insert(s), fault!(Invalid, "song {s} is given twice"));
     }
 
     Ok(())
@@ -740,7 +723,10 @@ fn hidden_first(l: &List) -> Option<(Op, Entry)> {
 }
 
 fn creation(name: &str, kind: u8, time: u32, more: Option<Node>) -> Result<(Op, Entry)> {
-  ensure!(!name.trim().is_empty(), "a playlist needs a name");
+  ensure!(
+    !name.trim().is_empty(),
+    fault!(Invalid, "a playlist needs a name")
+  );
   let mut row = vec![
     leaf("minm", name.into()),
     leaf("aePK", vec![kind]),
@@ -753,26 +739,19 @@ fn creation(name: &str, kind: u8, time: u32, more: Option<Node>) -> Result<(Op, 
   Ok((Op::Create(row.clone()), whole(CREATED, 0, name, &[], &row)))
 }
 
-/// `7:101010,FFD400,FF6A00,202020,FFFFFF` as Apple's app writes it.
-fn recipe(typed: &str) -> Result<Vec<u8>> {
-  let read = || {
-    let (style, colors) = typed.split_once(':')?;
-    let style = style.parse::<u8>().ok().filter(|n| (1..=9).contains(n))?;
-    let c: Vec<String> = colors
-      .split(',')
-      .map(|c| c.trim().trim_start_matches('#').to_uppercase())
-      .collect();
+/// The cover as Apple's app writes it.
+fn recipe(cover: &DrawnCover) -> Result<Vec<u8>> {
+  ensure!(
+    (1..=9).contains(&cover.style),
+    fault!(
+      Invalid,
+      "a drawn cover has a style from 1 to 9, not {}",
+      cover.style
+    )
+  );
+  let [a, b, c, d] = cover.colors.map(|c| c.to_string());
 
-    (c.len() == 5
-      && c
-        .iter()
-        .all(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit())))
-    .then_some((style, c))
-  };
-
-  let (style, c) = read().ok_or_else(|| anyhow!("a drawn cover takes a style from 1 to 9 and five colors, like 7:101010,FFD400,FF6A00,202020,FFFFFF, not {typed:?}"))?;
-
-  Ok(format!(r#"{{"version":"1.0","expressionId":{style},"colorInfo":{{"color1":"{}","color2":"{}","color3":"{}","color4":"{}"}},"textColor":"{}"}}"#, c[0], c[1], c[2], c[3], c[4]).into_bytes())
+  Ok(format!(r#"{{"version":"1.0","expressionId":{},"colorInfo":{{"color1":"{a}","color2":"{b}","color3":"{c}","color4":"{d}"}},"textColor":"{}"}}"#, cover.style, cover.text).into_bytes())
 }
 
 /// The other way round.
@@ -817,7 +796,10 @@ fn steps(action: &Action, lib: &Library, time: u32) -> Result<Vec<(Op, Entry)>> 
 }
 
 fn a_name(name: &str) -> Result<Vec<u8>> {
-  ensure!(!name.trim().is_empty(), "a playlist needs a name");
+  ensure!(
+    !name.trim().is_empty(),
+    fault!(Invalid, "a playlist needs a name")
+  );
   Ok(name.into())
 }
 
@@ -826,8 +808,11 @@ fn songs_of(lib: &Library, id: u32) -> Result<(&List, Vec<u32>)> {
   let l = lib.editable(id)?;
   ensure!(
     [ORDINARY, GENIUS].contains(&l.kind),
-    "{:?} is not an ordinary playlist, so its songs cannot be changed",
-    l.name()
+    fault!(
+      Invalid,
+      "{:?} is not an ordinary playlist, so its songs cannot be changed",
+      l.name()
+    )
   );
 
   Ok((l, l.songs()))
@@ -837,11 +822,12 @@ fn place(l: &List, songs: &[u32], s: u32) -> Result<usize> {
   let at: Vec<usize> = (0..songs.len()).filter(|i| songs[*i] == s).collect();
   match at[..] {
     [one] => Ok(one),
-    [] => bail!("song {s} is not in {:?}", l.name()),
-    _ => bail!(
+    [] => bail!(fault!(Invalid, "song {s} is not in {:?}", l.name())),
+    _ => bail!(fault!(
+      Invalid,
       "song {s} is in {:?} more than once, so it is not clear which one is meant",
       l.name()
-    ),
+    )),
   }
 }
 
@@ -850,8 +836,11 @@ fn sortable(lib: &Library, id: u32) -> Result<&List> {
   let l = lib.editable(id)?;
   ensure!(
     l.kind != GENIUS,
-    "{:?} is a Genius playlist: only its name, description and songs can be changed",
-    l.name()
+    fault!(
+      Invalid,
+      "{:?} is a Genius playlist: only its name, description and songs can be changed",
+      l.name()
+    )
   );
 
   Ok(l)
@@ -860,7 +849,10 @@ fn sortable(lib: &Library, id: u32) -> Result<&List> {
 fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
   Ok(match action {
     Action::Create { name, songs, .. } => {
-      ensure!(!songs.is_empty(), "a new playlist needs songs");
+      ensure!(
+        !songs.is_empty(),
+        fault!(Invalid, "a new playlist needs songs")
+      );
       lib.check_songs(songs)?;
       creation(name, ORDINARY, time, Some(leaf("mida", pack(songs))))?
     }
@@ -873,7 +865,10 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
         .collect();
       ensure!(
         songs.len() > 1,
-        "a Genius playlist needs songs besides the one it starts from"
+        fault!(
+          Invalid,
+          "a Genius playlist needs songs besides the one it starts from"
+        )
       );
 
       let (op, _) = creation(name, GENIUS, time, Some(leaf("mida", pack(&songs))))?;
@@ -894,7 +889,10 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
     Action::Rename(id, name) => setting(lib.editable(*id)?, "minm", a_name(name)?),
     Action::Describe(id, text) => {
       let l = lib.editable(*id)?;
-      ensure!(l.kind != FOLDER, "a folder has no description");
+      ensure!(
+        l.kind != FOLDER,
+        fault!(Invalid, "a folder has no description")
+      );
       setting(l, "aepd", text.clone().into())
     }
     Action::AddSongs(id, more) => {
@@ -902,7 +900,7 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
       lib.check_songs(more)?;
 
       if let Some(s) = more.iter().find(|s| songs.contains(s)) {
-        bail!("song {s} is already in {:?}", l.name());
+        bail!(fault!(Invalid, "song {s} is already in {:?}", l.name()));
       }
 
       songs.extend(more);
@@ -917,8 +915,11 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
 
       ensure!(
         !songs.is_empty(),
-        "that would leave {:?} without songs, which was not recorded; delete the playlist instead",
-        l.name()
+        fault!(
+          Invalid,
+          "that would leave {:?} without songs, which was not recorded; delete the playlist instead",
+          l.name()
+        )
       );
       setting(l, "mida", pack(&songs))
     }
@@ -932,8 +933,7 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
       let from = place(l, &songs, *song)?;
       ensure!(
         (1..=songs.len()).contains(to),
-        "place {to} is not between 1 and {}",
-        songs.len()
+        fault!(Invalid, "place {to} is not between 1 and {}", songs.len())
       );
       let s = songs.remove(from);
       songs.insert(to - 1, s);
@@ -943,7 +943,10 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
       let l = sortable(lib, *id)?;
       ensure!(
         l.kind != FOLDER,
-        "moving a folder into a folder was not recorded, so it is not done"
+        fault!(
+          Invalid,
+          "moving a folder into a folder was not recorded, so it is not done"
+        )
       );
       lib.check_folder(*folder)?;
       setting(l, "mpco", folder.to_be_bytes().into())
@@ -951,38 +954,47 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
     Action::SetCreated(id, day) => setting(
       sortable(lib, *id)?,
       "meia",
-      body::Field::named("lastPlayed")?.encode(day)?, // the same kind of day
+      body::seconds(*day)?.to_be_bytes().into(),
     ),
     Action::SortBy(id, column) => {
       let l = sortable(lib, *id)?;
-      ensure!(l.kind != FOLDER, "a folder has no sorting");
+      ensure!(l.kind != FOLDER, fault!(Invalid, "a folder has no sorting"));
       setting(l, "aePs", vec![*column])
     }
     Action::SortReversed(id, on) => {
       let l = sortable(lib, *id)?;
-      ensure!(l.kind != FOLDER, "a folder has no sorting");
+      ensure!(l.kind != FOLDER, fault!(Invalid, "a folder has no sorting"));
       setting(l, "aePr", vec![u8::from(*on)])
     }
     Action::DrawCover(id, typed) => {
       let l = sortable(lib, *id)?;
       ensure!(
         l.kind == ORDINARY,
-        "{:?} is not an ordinary playlist; only those were seen with a drawn cover",
-        l.name()
+        fault!(
+          Invalid,
+          "{:?} is not an ordinary playlist; only those were seen with a drawn cover",
+          l.name()
+        )
       );
       setting(l, COVER, recipe(typed)?)
     }
     Action::SetRule(id, text) => {
       let l = sortable(lib, *id)?;
-      ensure!(l.kind == SMART, "{:?} is not a smart playlist", l.name());
+      ensure!(
+        l.kind == SMART,
+        fault!(Invalid, "{:?} is not a smart playlist", l.name())
+      );
       setting(l, "aePD", title_contains(text)?)
     }
     Action::Publish(id) => {
       let l = sortable(lib, *id)?;
       ensure!(
         l.kind == ORDINARY,
-        "{:?} is not an ordinary playlist; only those were recorded being made public",
-        l.name()
+        fault!(
+          Invalid,
+          "{:?} is not an ordinary playlist; only those were recorded being made public",
+          l.name()
+        )
       );
       setting(l, PUBLIC, vec![1])
     }
@@ -1038,6 +1050,8 @@ pub struct Plan {
   pub entries: Vec<Entry>,
   /// Things the user should know before agreeing.
   pub notes: Vec<String>,
+  /// Whether the present photo goes and there is no copy of it.
+  pub loses_photo: bool,
 }
 
 enum Work {
@@ -1089,12 +1103,13 @@ fn stepped(lib: Library, steps: Vec<(Op, Entry)>, mut notes: Vec<String>) -> Pla
     work: Work::Steps(ops),
     entries,
     notes,
+    loses_photo: false,
   }
 }
 
-/// Work out what an action would do. Read-only. `history` is where writes are recorded.
-pub async fn prepare(cli: &StoreClient, history: &Path, action: Action) -> Result<Plan> {
-  let lib = Library::read(cli).await?;
+/// Work out what an action would do. Offline. `history` is where writes are recorded.
+pub fn prepare(history: &Path, lib: &Listing, lists: &[Node], action: Action) -> Result<Plan> {
+  let lib = Library::new(lib, lists)?;
 
   if let Some(change) = photo_change(&action, &lib)? {
     return photo_plan(history, lib, change);
@@ -1111,23 +1126,21 @@ pub async fn prepare(cli: &StoreClient, history: &Path, action: Action) -> Resul
   Ok(stepped(lib, steps, notes))
 }
 
-/// Do the steps one by one, each checked against a new listing. Returns the run's name in the
-/// history; None if there was nothing to change. `allow_public` must be set for anything that lets
+/// Do the steps one by one, each checked against a new listing. `allow_public` must be set for anything that lets
 /// others see a playlist. A photo goes up through `courier`.
 pub async fn apply(
   cli: &StoreClient,
   history: &Path,
   plan: Plan,
-  courier: Option<&Courier<'_>>,
+  courier: Option<&Courier>,
   allow_public: bool,
-) -> Result<Option<String>> {
-  ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
-  );
+) -> Result<()> {
   ensure!(
     allow_public || !plan.makes_public(),
-    "this shows the playlist to others: on your Apple Music profile, by link and in search. Nothing was sent"
+    fault!(
+      Refused,
+      "this shows the playlist to others: on your Apple Music profile, by link and in search. Nothing was sent"
+    )
   );
 
   let Plan {
@@ -1139,40 +1152,38 @@ pub async fn apply(
 
   let ops = match work {
     Work::Photo(change) => {
-      return photo(cli, history, lib, change, courier).await.map(Some);
+      return photo(cli, history, lib, change, courier).await;
     }
     Work::Steps(ops) => ops,
   };
 
   if ops.is_empty() {
-    return Ok(None);
+    return Ok(());
   }
 
   let publishing = matches!(ops[..], [Op::Create(_), Op::Set(_, PUBLIC, _)]);
   let mut run = Run::begin(history, cli, &lib.items).await?;
-  let id = run.id.clone();
   let done = perform(cli, &mut lib, &mut run, ops.into_iter().zip(entries)).await;
 
-  let done = if publishing {
+  if publishing {
     done.context("the playlist may have been made without being public")
   } else {
     done
-  };
-
-  done.with_context(|| format!("run {id}"))?;
-
-  Ok(Some(id))
+  }
 }
 
 async fn perform(
   cli: &StoreClient,
   lib: &mut Library,
   run: &mut Run,
-  steps: impl Iterator<Item = (Op, Entry)>,
+  steps: impl ExactSizeIterator<Item = (Op, Entry)>,
 ) -> Result<()> {
   let mut made = 0;
+  let total = steps.len();
 
-  for (mut op, mut e) in steps {
+  for (n, (mut op, mut e)) in steps.enumerate() {
+    cli.progress(Stage::Playlists, n, total);
+
     if let Op::Set(id @ 0, ..) = &mut op {
       (*id, e.song) = (made, made);
     }
@@ -1180,8 +1191,11 @@ async fn perform(
     let current = cli.current_revision(0).await?;
     ensure!(
       current == lib.revision,
-      "the library was changed elsewhere meanwhile (revision {} -> {current}); this step was not sent. Run it again",
-      lib.revision
+      fault!(
+        Changed,
+        "the library was changed elsewhere meanwhile (revision {} -> {current}); this step was not sent. Run it again",
+        lib.revision
+      )
     );
 
     let at = run.plan(e, lib.revision)?;
@@ -1200,7 +1214,10 @@ async fn perform(
       run.finish(at, "sent")?; // the id must not get lost
       ensure!(
         made != 0,
-        "the server gave the new playlist no id; look for it in the list of playlists"
+        fault!(
+          Unverified,
+          "the server gave the new playlist no id; look for it in the list of playlists"
+        )
       );
     }
 
@@ -1239,10 +1256,11 @@ async fn perform(
 
     if !wrong.is_empty() {
       run.finish(at, &format!("sent, but {}", wrong.join("; ")))?;
-      bail!(
+      bail!(fault!(
+        Unverified,
         "the playlists are not as this should leave them:\n  {}",
         wrong.join("\n  ")
-      );
+      ));
     }
 
     run.finish(at, "confirmed")?;
@@ -1295,7 +1313,7 @@ fn photo_change(action: &Action, lib: &Library) -> Result<Option<PhotoChange>> {
     Action::RemovePhoto(id) => {
       ensure!(
         lib.find(*id).is_none() || on_photo(*id),
-        "playlist {id} has no photo"
+        fault!(Invalid, "playlist {id} has no photo")
       );
       (*id, Cover::Drawn(AUTOMATIC.into()))
     }
@@ -1331,8 +1349,11 @@ fn photo_plan(history: &Path, lib: Library, change: PhotoChange) -> Result<Plan>
   let l = lib.editable(change.playlist)?;
   ensure!(
     l.kind == ORDINARY,
-    "{:?} is not an ordinary playlist; only those were seen with a cover of their own",
-    l.name()
+    fault!(
+      Invalid,
+      "{:?} is not an ordinary playlist; only those were seen with a cover of their own",
+      l.name()
+    )
   );
   let (old_token, old_recipe) = (l.get(TOKEN), l.get(COVER));
   let copy = kept_photo(history, &old_token);
@@ -1354,7 +1375,9 @@ fn photo_plan(history: &Path, lib: Library, change: PhotoChange) -> Result<Plan>
     notes.push("this playlist is public, so others will see the change".into());
   }
 
-  if is_photo(&old_token) && copy.is_none() {
+  let loses_photo = is_photo(&old_token) && copy.is_none();
+
+  if loses_photo {
     notes.push(
       "this cannot be undone: the present photo was not sent from here, so there is no copy".into(),
     );
@@ -1393,6 +1416,7 @@ fn photo_plan(history: &Path, lib: Library, change: PhotoChange) -> Result<Plan>
     work,
     entries,
     notes,
+    loses_photo,
   })
 }
 
@@ -1402,8 +1426,8 @@ async fn photo(
   history: &Path,
   lib: Library,
   change: PhotoChange,
-  courier: Option<&Courier<'_>>,
-) -> Result<String> {
+  courier: Option<&Courier>,
+) -> Result<()> {
   let l = lib.editable(change.playlist)?;
   let (old_token, old_recipe) = (l.get(TOKEN), l.get(COVER));
 
@@ -1425,8 +1449,11 @@ async fn photo(
   let current = cli.current_revision(0).await?;
   ensure!(
     current == lib.revision,
-    "the library was changed elsewhere meanwhile (revision {} -> {current}); nothing was sent. Run it again",
-    lib.revision
+    fault!(
+      Changed,
+      "the library was changed elsewhere meanwhile (revision {} -> {current}); nothing was sent. Run it again",
+      lib.revision
+    )
   );
 
   let changes = vec![
@@ -1470,7 +1497,7 @@ async fn photo(
 
   if let Err(e) = sent {
     run.finish(at, "failed, may or may not have been applied")?;
-    return Err(e.context(format!("run {}", run.id)));
+    return Err(e);
   }
 
   let mut wrong = Vec::new();
@@ -1503,15 +1530,16 @@ async fn photo(
 
     if wrong.is_empty() {
       run.finish(at, "confirmed")?;
-      return Ok(run.id.clone());
+      return Ok(());
     }
   }
 
   run.finish(at, &format!("sent, but {}", wrong.join("; ")))?;
-  bail!(
+  bail!(fault!(
+    Unverified,
     "the playlists are not as this should leave them:\n  {}",
     wrong.join("\n  ")
-  )
+  ))
 }
 
 /// Put the cover back that a PHOTO entry replaced.
@@ -1524,7 +1552,7 @@ fn photo_back(
 ) -> Result<Option<PhotoChange>> {
   let l = lib.editable(e.song)?;
   let [token, recipe] = &e.changes[..] else {
-    bail!("write {of} is damaged")
+    bail!(fault!(Storage, "write {of} is damaged"))
   };
 
   let (now, now_recipe) = (l.get(TOKEN), l.get(COVER));
@@ -1538,12 +1566,19 @@ fn photo_back(
 
   ensure!(
     ours || force,
-    "the cover was changed after this write; force puts the old one back anyway"
+    fault!(
+      Invalid,
+      "the cover was changed after this write; force puts the old one back anyway"
+    )
   );
 
   let new = if is_photo(&token.old) {
-    let file = kept_photo(root, &token.old)
-      .ok_or_else(|| anyhow!("there is no copy of the old photo, so it cannot be put back"))?;
+    let file = kept_photo(root, &token.old).ok_or_else(|| {
+      fault!(
+        Invalid,
+        "there is no copy of the old photo, so it cannot be put back"
+      )
+    })?;
     Cover::Photo(Image::load(&file)?.for_playlist())
   } else {
     Cover::Drawn(if recipe.old.is_empty() {
@@ -1565,16 +1600,20 @@ pub fn wrote(entries: &[Entry]) -> bool {
 }
 
 /// Work out how to take back playlist writes. `entries` are the chosen ones of run `id`: all of
-/// it, or one. `force` also undoes what was changed since. Read-only; send with `apply`.
-pub async fn undo(
-  cli: &StoreClient,
+/// it, or one. `force` also undoes what was changed since. Offline; send with `apply`.
+pub fn undo(
   history: &Path,
+  lib: &Listing,
+  lists: &[Node],
   id: &str,
   entries: &[Entry],
   force: bool,
 ) -> Result<Plan> {
-  ensure!(wrote(entries), "run {id} changed no playlists");
-  let lib = Library::read(cli).await?;
+  ensure!(
+    wrote(entries),
+    fault!(Invalid, "run {id} changed no playlists")
+  );
+  let lib = Library::new(lib, lists)?;
 
   if let [e] = entries
     && e.what == PHOTO
@@ -1593,8 +1632,11 @@ pub async fn undo(
     Some(e) => {
       ensure!(
         e.song != 0,
-        "it is not known which playlist this made; look for {:?} in the list of playlists",
-        e.title
+        fault!(
+          Invalid,
+          "it is not known which playlist this made; look for {:?} in the list of playlists",
+          e.title
+        )
       );
 
       let Some(l) = lib.find(e.song) else {
@@ -1619,8 +1661,11 @@ pub async fn undo(
       let since = differences(&[made], std::slice::from_ref(l));
       ensure!(
         since.is_empty() || force,
-        "changed after this write, so it was not deleted: {}. Force deletes it anyway",
-        since.join("; ")
+        fault!(
+          Invalid,
+          "changed after this write, so it was not deleted: {}. Force deletes it anyway",
+          since.join("; ")
+        )
       );
 
       // Other Genius playlists stay out of reach; this one was made from here.
@@ -1671,12 +1716,18 @@ fn still_there(mode: &Mode<'_>, lib: &Library, songs: &[u8]) -> Result<Vec<u8>> 
     .partition(|s| lib.titles.contains_key(s));
   ensure!(
     gone.is_empty() || mode.force,
-    "{} of the songs are no longer in the library: {gone:?}. force goes on without them",
-    gone.len()
+    fault!(
+      Invalid,
+      "{} of the songs are no longer in the library: {gone:?}. force goes on without them",
+      gone.len()
+    )
   );
   ensure!(
     !here.is_empty(),
-    "none of the songs are left, and a playlist without songs was not recorded"
+    fault!(
+      Invalid,
+      "none of the songs are left, and a playlist without songs was not recorded"
+    )
   );
 
   Ok(pack(&here))
@@ -1687,7 +1738,10 @@ fn set_back(mode: &Mode<'_>, lib: &Library, e: &Entry, of: String) -> Result<Opt
   let mut old = match e.judge(&l.row, mode.force) {
     Verdict::Already => return Ok(None),
     Verdict::Changed(now) => {
-      bail!("{now}, changed after this write; force puts the old value back anyway")
+      bail!(fault!(
+        Invalid,
+        "{now}, changed after this write; force puts the old value back anyway"
+      ))
     }
     Verdict::Restore(back) => back.into_iter().next().expect("one change").1,
   };
@@ -1695,14 +1749,17 @@ fn set_back(mode: &Mode<'_>, lib: &Library, e: &Entry, of: String) -> Result<Opt
   let code = all_fields()
     .map(|f| f.0)
     .find(|c| *c == e.changes[0].code)
-    .ok_or_else(|| anyhow!("write {of} is damaged"))?;
+    .ok_or_else(|| fault!(Storage, "write {of} is damaged"))?;
 
   match code {
     "mida" => old = still_there(mode, lib, &old)?,
     PUBLIC => ensure!(
       old.iter().all(|b| *b == 0),
-      "undoing this would make {:?} public again, which an undo never does. Publish it if you want that",
-      l.name()
+      fault!(
+        Invalid,
+        "undoing this would make {:?} public again, which an undo never does. Publish it if you want that",
+        l.name()
+      )
     ),
     "mpco" => {
       // The field is missing at the top level.
@@ -1791,7 +1848,10 @@ fn rebuild(
     match lib.check_folder(folder) {
       Ok(()) => steps.push(setting(&new, "mpco", old("mpco"))),
       Err(_) if mode.force => notes.push("its folder is gone, so it goes to the top level".into()),
-      Err(_) => bail!("its folder is no longer there; force makes it at the top level"),
+      Err(_) => bail!(fault!(
+        Invalid,
+        "its folder is no longer there; force makes it at the top level"
+      )),
     }
   }
 
@@ -1848,23 +1908,6 @@ pub fn places(song: u32, nodes: &[Node]) -> Result<Vec<String>> {
     (!at.is_empty()).then(|| format!("playlist {} {:?} at {}", l.id, l.name(), at.join(", ")))
   });
   Ok(found.collect())
-}
-
-/// The names of the playlists that list each song; smart ones are not looked at.
-pub fn holding(nodes: &[Node]) -> Result<std::collections::HashMap<u32, Vec<String>>> {
-  let mut out: std::collections::HashMap<u32, Vec<String>> = Default::default();
-
-  for l in List::all(nodes)? {
-    for song in l
-      .songs()
-      .into_iter()
-      .collect::<std::collections::BTreeSet<_>>()
-    {
-      out.entry(song).or_default().push(format!("{:?}", l.name()));
-    }
-  }
-
-  Ok(out)
 }
 
 /// How the playlists differ from the old ones without this song.
@@ -2059,7 +2102,7 @@ mod tests {
     Library {
       revision: 4,
       lists: List::all(&listing(songs)).unwrap(),
-      items: vec![],
+      items: Arc::default(),
       titles,
     }
   }

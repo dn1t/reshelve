@@ -1,12 +1,9 @@
-//! Likely duplicates in a saved snapshot. A report and nothing more: it never deletes, and it does
-//! not contact Apple.
+//! Likely duplicates in a listing of songs. A report and nothing more.
 
+use crate::library::{Duplicates, Likeness, SongId};
 use crate::net::client::listed;
-use crate::ops::{edits, playlists};
 use crate::wire::daap::{self, Node};
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Copies of one recording can differ this much in length, in ms: padding and other encoders.
 const LEEWAY: u64 = 2000;
@@ -90,17 +87,16 @@ fn first_named(folded: &str) -> String {
   words[..end].join(" ")
 }
 
-pub struct Song {
-  pub id: u32,
-  pub title: String,
-  pub artist: String,
-  pub album: String,
-  pub ms: u64,
-  pub kbps: u64,
-  pub status: u64,
-  pub rating: u64,
-  pub track: (u64, u64),
-  pub catalog: u64,
+struct Song {
+  id: u32,
+  artist: String,
+  album: String,
+  ms: u64,
+  kbps: u64,
+  status: u64,
+  rating: u64,
+  track: (u64, u64),
+  catalog: u64,
   core: String,
   extra: BTreeSet<String>,
 }
@@ -122,38 +118,19 @@ impl Song {
       rating: n("ascr"),
       track: (n("asdn"), n("astn")),
       catalog: n("ajsa"),
-      title: t("minm"),
       core,
       extra,
     }
   }
 
   /// Matched, uploaded, purchased or from Apple Music; other statuses have no audio to play.
-  pub fn has_audio(&self) -> bool {
+  fn has_audio(&self) -> bool {
     [1, 2, 3, 8].contains(&self.status)
   }
-
-  pub fn kind(&self) -> &'static str {
-    match self.status {
-      1 => "purchased",
-      2 => "matched",
-      3 => "uploaded",
-      8 => "Apple Music",
-      _ => "NO AUDIO",
-    }
-  }
-}
-
-/// How sure it is that a group is one recording twice.
-#[derive(Debug, PartialEq, PartialOrd, Eq, Ord, Clone, Copy)]
-pub enum Level {
-  VeryLikely,
-  Likely,
-  Possible,
 }
 
 struct Group {
-  level: Level,
+  level: Likeness,
   /// Places in the list of songs, the strongest copy first.
   songs: Vec<usize>,
   why: Vec<String>,
@@ -312,10 +289,10 @@ fn judge(all: &[Song], mut songs: Vec<usize>) -> Group {
       || spread > LEEWAY as f64 / 1000.0
       || first.artist.is_empty() =>
     {
-      Level::Possible
+      Likeness::Possible
     }
-    _ if catalog || (album && place && spread <= 1.0) => Level::VeryLikely,
-    _ => Level::Likely,
+    _ if catalog || (album && place && spread <= 1.0) => Likeness::VeryLikely,
+    _ => Likeness::Likely,
   };
 
   songs.sort_by_key(|i| (!of(i).has_audio(), std::cmp::Reverse(of(i).kbps), of(i).id));
@@ -327,52 +304,19 @@ fn judge(all: &[Song], mut songs: Vec<usize>) -> Group {
   }
 }
 
-/// Songs that may be copies of each other.
-pub struct Duplicates {
-  pub level: Level,
-  /// The copy with audio and the highest bit rate first; that is no advice to delete the others.
-  pub songs: Vec<Found>,
-  /// What speaks for it.
-  pub why: Vec<String>,
-  /// What speaks against deleting any.
-  pub beware: Vec<String>,
-}
+/// Look through a listing of songs.
+pub fn report(items: &[Node]) -> Vec<Duplicates> {
+  let all: Vec<Song> = listed(items).into_iter().map(Song::read).collect();
 
-/// One of them, and the playlists it is in.
-pub struct Found {
-  pub song: Song,
-  pub playlists: Vec<String>,
-}
-
-/// Look through a saved snapshot. Offline and read-only. It compares names, lengths and Apple's
-/// numbers, not the sound, so it can be wrong both ways.
-pub fn report(dir: &Path) -> Result<Vec<Duplicates>> {
-  let items = edits::load(dir, "items.dmap")?;
-  let all: Vec<Song> = listed(&items).into_iter().map(Song::read).collect();
-  let places: HashMap<u32, Vec<String>> = playlists::holding(&edits::load(dir, "playlists.dmap")?)?;
-
-  let found = groups(&all);
-  let mut all: Vec<Option<Song>> = all.into_iter().map(Some).collect();
-
-  Ok(
-    found
-      .into_iter()
-      .map(|g| Duplicates {
-        level: g.level,
-        songs: g
-          .songs
-          .iter()
-          .filter_map(|i| all[*i].take())
-          .map(|song| Found {
-            playlists: places.get(&song.id).cloned().unwrap_or_default(),
-            song,
-          })
-          .collect(),
-        why: g.why,
-        beware: g.beware,
-      })
-      .collect(),
-  )
+  groups(&all)
+    .into_iter()
+    .map(|g| Duplicates {
+      likeness: g.level,
+      songs: g.songs.iter().map(|i| SongId(all[*i].id)).collect(),
+      why: g.why,
+      beware: g.beware,
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -383,7 +327,6 @@ mod tests {
     let (core, extra) = parts(title);
     Song {
       id,
-      title: title.into(),
       artist: artist.into(),
       album: album.into(),
       ms,
@@ -397,7 +340,7 @@ mod tests {
     }
   }
 
-  fn found(all: &[Song]) -> Vec<(Level, Vec<u32>)> {
+  fn found(all: &[Song]) -> Vec<(Likeness, Vec<u32>)> {
     groups(all)
       .iter()
       .map(|g| (g.level, g.songs.iter().map(|i| all[*i].id).collect()))
@@ -409,22 +352,22 @@ mod tests {
     let a = || song(1, "Don't Stop (feat. B)", "A", "X", 200_000);
     assert_eq!(
       found(&[a(), song(2, "don’t stop", "A feat. B", "x", 200_900)]),
-      [(Level::VeryLikely, vec![1, 2])]
+      [(Likeness::VeryLikely, vec![1, 2])]
     );
     assert_eq!(
       found(&[a(), song(2, "Don't Stop", "A", "Best of", 201_500)]),
-      [(Level::Likely, vec![1, 2])]
+      [(Likeness::Likely, vec![1, 2])]
     );
     assert_eq!(
       found(&[a(), song(2, "Don't Stop (Live)", "A", "X", 200_000)]),
-      [(Level::Possible, vec![1, 2])]
+      [(Likeness::Possible, vec![1, 2])]
     );
     assert_eq!(
       found(&[
         a(),
         song(2, "Don't Stop - 2011 Remaster", "A", "X", 200_000)
       ]),
-      [(Level::Possible, vec![1, 2])]
+      [(Likeness::Possible, vec![1, 2])]
     );
 
     for other in [
@@ -460,16 +403,19 @@ mod tests {
       found(&[song(1, "S", "A", "X", 1000), b])
     };
 
-    assert_eq!(pair(&|b| b.rating = 1), [(Level::Possible, vec![1, 2])]);
-    assert_eq!(pair(&|b| b.track = (1, 2)), [(Level::Likely, vec![1, 2])]);
+    assert_eq!(pair(&|b| b.rating = 1), [(Likeness::Possible, vec![1, 2])]);
+    assert_eq!(
+      pair(&|b| b.track = (1, 2)),
+      [(Likeness::Likely, vec![1, 2])]
+    );
     assert_eq!(
       pair(&|b| b.kbps = 320),
-      [(Level::VeryLikely, vec![2, 1])],
+      [(Likeness::VeryLikely, vec![2, 1])],
       "the better copy first"
     );
     assert_eq!(
       pair(&|b| (b.kbps, b.status) = (320, 6)),
-      [(Level::VeryLikely, vec![1, 2])],
+      [(Likeness::VeryLikely, vec![1, 2])],
       "no audio goes last"
     );
 
@@ -480,7 +426,7 @@ mod tests {
 
     assert_eq!(
       found(&[matched(1, "S"), matched(2, "Mix")]),
-      [(Level::Possible, vec![1, 2])]
+      [(Likeness::Possible, vec![1, 2])]
     );
   }
 
@@ -490,6 +436,6 @@ mod tests {
     let all: Vec<Song> = (0..5)
       .map(|i| song(i + 1, "S", "A", "X", 1000 + 1500 * u64::from(i)))
       .collect();
-    assert_eq!(found(&all), [(Level::Possible, vec![1, 2, 3, 4, 5])]);
+    assert_eq!(found(&all), [(Likeness::Possible, vec![1, 2, 3, 4, 5])]);
   }
 }

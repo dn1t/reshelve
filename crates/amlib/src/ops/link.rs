@@ -7,16 +7,19 @@
 //! wait, own names and cover back. No way to take a link away was found, only to replace it by
 //! another. Hence it goes song by song.
 
+use crate::error::fault;
 use crate::media::files::Found;
 use crate::net::catalog::Catalog;
 use crate::net::client::{StoreClient, Track, listed};
 use crate::net::courier::{Courier, Image};
 use crate::ops::artwork;
-use crate::ops::edits::{self, Library, Sending};
+use crate::ops::edits::{self, Listing, Sending};
 use crate::ops::history::{self, Change, Entry, Run, Verdict};
 use crate::ops::undo;
 use crate::ops::upload::album_artist;
-use crate::wire::body::Field;
+use crate::plan::Stage;
+use crate::signer::blocking;
+use crate::wire::body::Spec;
 use crate::wire::daap::{self, Node};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -50,7 +53,8 @@ pub struct Goal {
 pub struct Linker<'a> {
   pub cli: &'a StoreClient,
   pub sending: &'a Sending,
-  pub courier: &'a Courier<'a>,
+  /// Needed to put covers back on.
+  pub courier: Option<&'a Courier>,
   pub catalog: &'a Catalog,
 }
 
@@ -94,9 +98,10 @@ fn sorts(items: &[Node], goal: &Goal) -> Result<Sorts> {
     .iter()
     .find(|a| all.iter().any(|b| a.1 == b.1 && a.2 != b.2))
   {
-    bail!(
+    bail!(fault!(
+      Invalid,
       "the songs by {artist:?} have different sort names for the album artist, and linking would give all of them the same. Set one first. Nothing was sent"
-    );
+    ));
   }
 
   Ok(if all.iter().all(|s| s.2.is_empty()) {
@@ -129,8 +134,8 @@ fn linked(albums: &[Node], album: &str) -> u64 {
 
 /// The copy of the cover a song has now.
 fn kept(history: &Path, t: &Track) -> Result<PathBuf> {
-  let path = history::cover(history, t.artwork_token.as_bytes()).with_context(|| {
-    format!(
+  let path = history::cover(history, t.artwork_token.as_bytes()).ok_or_else(|| {
+    fault!(NotFound,
       "there is no copy of the cover of {} {}, so it could not be put back. Give the files the songs came from. Nothing was sent",
       t.miid, t.title
     )
@@ -139,8 +144,11 @@ fn kept(history: &Path, t: &Track) -> Result<PathBuf> {
     Image::load(&path)?
       .sha256_hex()
       .eq_ignore_ascii_case(&t.artwork_token),
-    "the copy in {} is damaged; nothing was sent",
-    path.display()
+    fault!(
+      Storage,
+      "the copy in {} is damaged; nothing was sent",
+      path.display()
+    )
   );
 
   Ok(path)
@@ -149,7 +157,7 @@ fn kept(history: &Path, t: &Track) -> Result<PathBuf> {
 fn songs_of<'a>(tracks: &'a [Track], goal: &Goal) -> Result<Vec<&'a Track>> {
   ensure!(
     !goal.title.trim().is_empty() && !goal.artist.trim().is_empty(),
-    "the album and its artist must not be empty"
+    fault!(Invalid, "the album and its artist must not be empty")
   );
 
   let songs: Vec<&Track> = goal
@@ -159,17 +167,20 @@ fn songs_of<'a>(tracks: &'a [Track], goal: &Goal) -> Result<Vec<&'a Track>> {
       tracks
         .iter()
         .find(|t| t.miid == *id)
-        .with_context(|| format!("song {id} is no longer in the library"))
+        .ok_or_else(|| fault!(NotFound, "song {id} is not in this library"))
     })
     .collect::<Result<_>>()?;
-  ensure!(!songs.is_empty(), "no songs");
+  ensure!(!songs.is_empty(), fault!(Invalid, "which songs?"));
 
   for t in &songs {
     ensure!(
       t.has_audio && t.matched.is_none() && t.catalog_album.is_none(),
-      "{} {} is not an upload of yours, so Apple decides its album; nothing was sent",
-      t.miid,
-      t.title
+      fault!(
+        Invalid,
+        "{} {} is not an upload of yours, so Apple decides its album; nothing was sent",
+        t.miid,
+        t.title
+      )
     );
   }
 
@@ -182,13 +193,14 @@ fn songs_of<'a>(tracks: &'a [Track], goal: &Goal) -> Result<Vec<&'a Track>> {
     .iter()
     .find(|t| named(t) && !goal.songs.contains(&t.miid))
   {
-    bail!(
+    bail!(fault!(
+      Invalid,
       "the library already has an album {:?} by {:?} with {} {} in it. The songs would mix with it for a moment, and its link could be taken for theirs. Nothing was sent",
       goal.title,
       goal.artist,
       t.miid,
       t.title
-    );
+    ));
   }
 
   Ok(songs)
@@ -200,7 +212,7 @@ fn covers_in(files: &[PathBuf], own: &[&Track]) -> Result<Vec<Image>> {
     return Ok(vec![]);
   }
 
-  let found = Found::load(files)?.covers(None)?;
+  let found = blocking(|| Found::load(files)?.covers(None))?;
 
   Ok(
     found
@@ -222,6 +234,12 @@ enum Picked {
 }
 
 impl Linker<'_> {
+  pub fn courier(&self) -> Result<&Courier> {
+    self
+      .courier
+      .ok_or_else(|| fault!(Invalid, "covers need an `Identity`"))
+  }
+
   /// Does the store offer such an album today? Apple also links to albums it has withdrawn.
   async fn offered(&self, goal: &Goal) -> String {
     let all = match self.catalog.albums_like(&goal.title, &goal.artist).await {
@@ -247,7 +265,7 @@ impl Linker<'_> {
 
   /// Everything `run` would check before it sends anything. The link cannot be removed again, only
   /// replaced, so show this first.
-  pub async fn preview(&self, lib: &Library, goal: &Goal, files: &[PathBuf]) -> Result<Preview> {
+  pub async fn preview(&self, lib: &Listing, goal: &Goal, files: &[PathBuf]) -> Result<Preview> {
     let tracks = Track::list(&lib.items);
     let songs = songs_of(&tracks, goal)?;
     let own: Vec<&Track> = songs
@@ -290,14 +308,9 @@ impl Linker<'_> {
 
   /// Link the songs. CANNOT be taken back, only replaced by another link. Names and covers are
   /// changed for a moment and put back. `files` are the songs' own files or folders, for covers
-  /// there is no copy of. Returns the run's name.
-  pub async fn run(&self, goal: &Goal, files: &[PathBuf]) -> Result<String> {
-    ensure!(
-      !self.cli.is_dry_run(),
-      "this client is a dry run, so nothing can be sent"
-    );
-
-    let lib = Library::read(self.cli).await?;
+  /// there is no copy of.
+  pub async fn run(&self, goal: &Goal, files: &[PathBuf]) -> Result<()> {
+    let lib = Listing::read(self.cli).await?;
     let tracks = Track::list(&lib.items);
     let songs = songs_of(&tracks, goal)?;
     let own: Vec<&Track> = songs
@@ -342,6 +355,7 @@ impl Linker<'_> {
     let mut id = None;
 
     for (n, song) in songs.iter().enumerate() {
+      self.cli.progress(Stage::Linking, n, songs.len());
       log::info!("[{}/{}] {} ({})", n + 1, songs.len(), song.title, song.miid);
       id = Some(self.pass(goal, song, &mut run, id, &was).await?);
     }
@@ -351,8 +365,9 @@ impl Linker<'_> {
 
     // All is as it was. What the user changes from here on is not for an undo to take back.
     run.keep(PLAN, &plan(&vec![]))?;
+    self.cli.progress(Stage::Linking, songs.len(), songs.len());
 
-    Ok(run.id.clone())
+    Ok(())
   }
 
   /// One song through all the steps. Whatever happens in the middle, names and covers go back.
@@ -380,9 +395,10 @@ impl Linker<'_> {
 
     let (id, name) = match (found, back) {
       (Ok(Picked::Right(id, name)), Ok(())) => (id, name),
-      (Ok(Picked::Doubt(why)), Ok(())) => bail!(
+      (Ok(Picked::Doubt(why)), Ok(())) => bail!(fault!(
+        Unverified,
         "{why}\nNames and covers are back as they were. The songs after this one were not touched."
-      ),
+      )),
       (Err(e), Ok(())) => return Err(e.context("stopped; names and covers are back as they were")),
       (Ok(Picked::Doubt(why)), Err(e)) => {
         return Err(e.context(format!(
@@ -423,15 +439,17 @@ impl Linker<'_> {
       artwork::take_off(self.cli, &[song], run).await?;
     }
 
-    let lib = Library::read(self.cli).await?;
+    let lib = Listing::read(self.cli).await?;
     let rows = edits::by_id(&lib.items);
-    let row = rows.get(&song.miid).context("the song is gone")?;
+    let row = rows
+      .get(&song.miid)
+      .ok_or_else(|| fault!(Changed, "the song is gone"))?;
     let old = linked(&self.cli.groups("albums").await?, &text(row, "ajAi"));
 
     let mut names = Vec::new();
 
     for (what, value) in [("album", &goal.title), ("albumArtist", &goal.artist)] {
-      let field = Field::named(what)?;
+      let field = Spec::named(what)?;
       names.push(Entry::new(
         what,
         song.miid,
@@ -456,7 +474,9 @@ impl Linker<'_> {
 
       let items = self.cli.items().await?;
       let rows = edits::by_id(&items);
-      let row = rows.get(&song.miid).context("the song is gone")?;
+      let row = rows
+        .get(&song.miid)
+        .ok_or_else(|| fault!(Changed, "the song is gone"))?;
 
       id = linked(&self.cli.groups("albums").await?, &text(row, "ajAi"));
 
@@ -525,7 +545,7 @@ impl Linker<'_> {
 
   /// Take back what this pass wrote. The names go back even if the cover does not.
   async fn back(&self, song: &Track, run: &mut Run, from: usize) -> Result<()> {
-    let lib = Library::read(self.cli).await?;
+    let lib = Listing::read(self.cli).await?;
     let rows = edits::by_id(&lib.items);
     let (mut names, mut trouble) = (Vec::new(), Vec::new());
     let mut bare = false;
@@ -565,22 +585,25 @@ impl Linker<'_> {
       let t = now
         .iter()
         .find(|t| t.miid == song.miid)
-        .context("the song is gone")?;
+        .ok_or_else(|| fault!(Changed, "the song is gone"))?;
       let image = Image::load(&kept(&self.sending.history, song)?)?;
 
-      if let Err(e) = artwork::upload(self.cli, self.courier, &[t], &image, run).await {
+      if let Err(e) = artwork::upload(self.cli, self.courier()?, &[t], &image, run).await {
         trouble.push(format!("{e:#}"));
       }
     }
 
     if !names.is_empty() {
-      let lib = Library::read(self.cli).await?;
+      let lib = Listing::read(self.cli).await?;
       if let Err(e) = edits::apply(self.cli, self.sending, &lib, names, Some(run)).await {
         trouble.push(format!("{e:#}"));
       }
     }
 
-    ensure!(trouble.is_empty(), "{}", trouble.join("\n"));
+    ensure!(
+      trouble.is_empty(),
+      fault!(Unverified, "{}", trouble.join("\n"))
+    );
 
     Ok(())
   }
@@ -595,7 +618,7 @@ impl Linker<'_> {
     let mut own = None;
 
     for _ in 0..=was.len() {
-      let lib = Library::read(self.cli).await?;
+      let lib = Listing::read(self.cli).await?;
       let rows = edits::by_id(&lib.items);
       let lost = |s: &&(u32, String, String)| {
         rows
@@ -624,7 +647,10 @@ impl Linker<'_> {
       edits::apply(self.cli, self.sending, &lib, vec![entry], Some(run)).await?;
     }
 
-    bail!("the sort names of the album artists do not stay as they were")
+    bail!(fault!(
+      Unverified,
+      "the sort names of the album artists do not stay as they were"
+    ))
   }
 
   /// The same for a run that broke off, once its names are back.
@@ -649,31 +675,10 @@ impl Linker<'_> {
   pub async fn resume(&self, id: &str, files: &[PathBuf]) -> Result<()> {
     let history = &self.sending.history;
     let (id, entries) = history::load(history, id)?;
-    let bad = || format!("{PLAN} of run {id} is damaged");
-    let plan = read_plan(history, &id)?;
+    let goal = left(history, &id, &entries)?;
+    log::info!("{} song(s) are still to be linked", goal.songs.len());
 
-    let done: Vec<u32> = entries
-      .iter()
-      .filter(|e| e.what == LINK)
-      .map(|e| e.song)
-      .collect();
-    let word = |k: &str| plan[k].as_str().map(str::to_string).with_context(bad);
-    let all: Vec<u32> = plan["songs"]
-      .as_array()
-      .with_context(bad)?
-      .iter()
-      .filter_map(|s| s.as_u64()?.try_into().ok())
-      .collect();
-    let goal = Goal {
-      title: word("title")?,
-      artist: word("artist")?,
-      accept: plan["accept"].as_u64(),
-      songs: all.iter().copied().filter(|s| !done.contains(s)).collect(),
-    };
-
-    log::info!("{} of {} song(s) are linked", done.len(), all.len());
-
-    let lib = Library::read(self.cli).await?;
+    let lib = Listing::read(self.cli).await?;
     let back = undo::plan(history, &lib, &id, &entries, false)?;
     let left: Vec<String> = back
       .left
@@ -683,8 +688,11 @@ impl Linker<'_> {
     undo::apply(self, &lib, back).await?;
     ensure!(
       left.is_empty(),
-      "not everything could be put back, so linking does not go on:\n  {}",
-      left.join("\n  ")
+      fault!(
+        Unverified,
+        "not everything could be put back, so linking does not go on:\n  {}",
+        left.join("\n  ")
+      )
     );
 
     if goal.songs.is_empty() {
@@ -692,13 +700,11 @@ impl Linker<'_> {
       return Ok(());
     }
 
-    self.run(&goal, files).await?;
-
-    Ok(())
+    self.run(&goal, files).await
   }
 
   /// Every song of the library as it was, the album linked.
-  async fn finish(&self, lib: &Library, goal: &Goal, id: u64) -> Result<()> {
+  async fn finish(&self, lib: &Listing, goal: &Goal, id: u64) -> Result<()> {
     let items = self.cli.items().await?;
     let (then, now) = (edits::by_id(&lib.items), edits::by_id(&items));
     let mut wrong = Vec::new();
@@ -746,8 +752,11 @@ impl Linker<'_> {
 
     ensure!(
       wrong.is_empty(),
-      "linked, but not everything is as it was:\n  {}",
-      wrong.join("\n  ")
+      fault!(
+        Unverified,
+        "linked, but not everything is as it was:\n  {}",
+        wrong.join("\n  ")
+      )
     );
     log::info!(
       "checked: {} song(s) linked to {id}; names, covers and all other songs are as before",
@@ -761,7 +770,46 @@ impl Linker<'_> {
 fn read_plan(history: &Path, id: &str) -> Result<serde_json::Value> {
   let path = history.join(id).join(PLAN);
   serde_json::from_slice(&std::fs::read(path)?)
-    .with_context(|| format!("{PLAN} of run {id} is damaged"))
+    .map_err(|_| fault!(Storage, "{PLAN} of run {id} is damaged"))
+}
+
+/// What is left to link of a run that broke off.
+pub fn left(history: &Path, id: &str, entries: &[Entry]) -> Result<Goal> {
+  let bad = || fault!(Storage, "{PLAN} of run {id} is damaged");
+  let plan = read_plan(history, id)?;
+  let word = |k: &str| plan[k].as_str().map(str::to_string).ok_or_else(bad);
+  let done = |song: &u32| entries.iter().any(|e| e.what == LINK && e.song == *song);
+
+  Ok(Goal {
+    title: word("title")?,
+    artist: word("artist")?,
+    accept: plan["accept"].as_u64(),
+    songs: plan["songs"]
+      .as_array()
+      .ok_or_else(bad)?
+      .iter()
+      .filter_map(|s| s.as_u64()?.try_into().ok())
+      .filter(|s| !done(s))
+      .collect(),
+  })
+}
+
+/// Whether songs of a linking run are still without their link.
+pub fn unfinished(history: &Path, id: &str, entries: &[Entry]) -> bool {
+  left(history, id, entries).is_ok_and(|goal| !goal.songs.is_empty())
+}
+
+/// The links a run would make, or why it cannot. Offline.
+pub fn planned(lib: &Listing, goal: &Goal) -> Result<Vec<Entry>> {
+  let tracks = Track::list(&lib.items);
+  let songs = songs_of(&tracks, goal)?;
+
+  Ok(
+    songs
+      .iter()
+      .map(|t| Entry::new(LINK, t.miid, &t.title, vec![]))
+      .collect(),
+  )
 }
 
 /// Whether run `id` was a linking run.
@@ -804,7 +852,7 @@ pub async fn report(
   };
 
   let (Some(before), Some(now)) = (before, now) else {
-    log::warn!("could not check whether an album got linked");
+    cli.warn("could not check whether an album got linked".into());
     return;
   };
 
@@ -830,11 +878,11 @@ pub async fn report(
       }
     };
 
-    log::warn!(
+    cli.warn(format!(
       "LINK CHANGED: the album of {songs:?} was linked to {}, now to {}",
       name(a),
       name(b)
-    );
+    ));
   }
 }
 

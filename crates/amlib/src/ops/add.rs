@@ -7,12 +7,13 @@
 //! ajCA { mstc; mlid=0; musr; mikd=1; mida { ajPG "pl.…" } }                              [iOS code]
 //! ```
 
+use crate::error::fault;
 use crate::net::catalog::Catalog;
 use crate::net::client::{StoreClient, listed};
 use crate::ops::history::{Change, Entry, Run};
 use crate::ops::playlists;
 use crate::wire::daap::{self, Node, container, tlv, u8_, u32_};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -24,41 +25,23 @@ const APPLES_LIST: u64 = 7;
 const ASKED: &str = "asked Apple Music for";
 const REMOVED: &str = "taken out again";
 
-/// Something of the Apple Music catalog to add.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Wanted {
+/// Something in the Apple Music catalog, by the id its page on music.apple.com has.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CatalogItem {
+  /// One song.
   Song(u64),
+  /// A whole album.
   Album(u64),
+  /// A playlist, by an id like `pl.f4d106fed2bd41149aaacabb233eb5eb`.
   Playlist(String),
 }
 
-impl Wanted {
-  /// `song:ID`, `album:ID` or `playlist:pl.ID`.
-  pub fn read(typed: &str) -> Result<Wanted> {
-    let bad = || anyhow!("adding takes song:ID, album:ID or playlist:pl.ID, not {typed:?}");
-    let (kind, id) = typed.split_once(':').ok_or_else(bad)?;
-    let number = || id.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(bad);
-
-    Ok(match kind {
-      "song" => Wanted::Song(number()?),
-      "album" => Wanted::Album(number()?),
-      "playlist"
-        if id.len() > 3
-          && id.starts_with("pl.")
-          && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) =>
-      {
-        Wanted::Playlist(id.into())
-      }
-      _ => return Err(bad()),
-    })
-  }
-
+impl CatalogItem {
   fn request(&self, revision: u32, time: u32) -> Vec<u8> {
     let (kind, key) = match self {
-      Wanted::Song(id) | Wanted::Album(id) => (2, tlv("ajCI", id.to_string().as_bytes())),
-      Wanted::Playlist(id) => (1, tlv("ajPG", id.as_bytes())),
+      CatalogItem::Song(id) | CatalogItem::Album(id) => (2, tlv("ajCI", id.to_string().as_bytes())),
+      CatalogItem::Playlist(id) => (1, tlv("ajPG", id.as_bytes())),
     };
 
     container(
@@ -161,27 +144,47 @@ fn new_ids(before: &Rows, now: &Rows) -> Vec<u32> {
     .collect()
 }
 
+/// An id that can be one.
+pub fn check(want: &CatalogItem) -> Result<()> {
+  let sound = match want {
+    CatalogItem::Song(id) | CatalogItem::Album(id) => *id > 0,
+    CatalogItem::Playlist(id) => {
+      id.len() > 3
+        && id.starts_with("pl.")
+        && id
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    }
+  };
+
+  ensure!(
+    sound,
+    fault!(Invalid, "{want:?} is not an id of the Apple Music catalog")
+  );
+  Ok(())
+}
+
 /// What the catalog calls it. A playlist's name is known only once it is added.
-pub async fn title(catalog: &Catalog, want: &Wanted) -> Result<String> {
+pub async fn title(catalog: &Catalog, want: &CatalogItem) -> Result<String> {
   Ok(match want {
-    Wanted::Song(id) => catalog.song(*id).await?.title,
-    Wanted::Album(id) => {
+    CatalogItem::Song(id) => catalog.song(*id).await?.title,
+    CatalogItem::Album(id) => {
       catalog
         .album(*id)
         .await?
-        .ok_or_else(|| anyhow!("album {id} is not in this country's catalog"))?
+        .ok_or_else(|| fault!(NotFound, "album {id} is not in this country's catalog"))?
         .title
     }
-    Wanted::Playlist(id) => id.clone(),
+    CatalogItem::Playlist(id) => id.clone(),
   })
 }
 
 /// How many songs of it are in the library already.
-pub fn present(want: &Wanted, items: &[Node]) -> usize {
+pub fn present(want: &CatalogItem, items: &[Node]) -> usize {
   let (code, id) = match want {
-    Wanted::Song(id) => ("ajsa", *id),
-    Wanted::Album(id) => ("aePI", *id),
-    Wanted::Playlist(_) => return 0,
+    CatalogItem::Song(id) => ("ajsa", *id),
+    CatalogItem::Album(id) => ("aePI", *id),
+    CatalogItem::Playlist(_) => return 0,
   };
 
   listed(items)
@@ -190,25 +193,21 @@ pub fn present(want: &Wanted, items: &[Node]) -> usize {
     .count()
 }
 
-/// Add it, as "Add to Library" does; `title` is what `title` gave. Returns the run's name, which
-/// `undo` takes out again; None if nothing new appeared.
-pub async fn add(
-  cli: &StoreClient,
-  history: &Path,
-  want: &Wanted,
-  title: &str,
-) -> Result<Option<String>> {
-  ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
-  );
+/// What the journal says before it is known what came.
+pub fn planned(title: &str) -> Entry {
+  Entry::new(ASKED, 0, title, vec![])
+}
+
+/// Add it, as "Add to Library" does; `title` is what `title` gave. Nothing new may appear, which is
+/// only logged and written down.
+pub async fn add(cli: &StoreClient, history: &Path, want: &CatalogItem, title: &str) -> Result<()> {
   let revision = cli.current_revision(0).await?;
   let (lists, items) = (cli.playlists_all().await?, cli.items().await?);
 
-  if let Wanted::Playlist(id) = want {
+  if let CatalogItem::Playlist(id) = want {
     ensure!(
       !listed(&lists).iter().any(|r| text(r, "ajPG") == *id),
-      "this playlist is in the library already"
+      fault!(Invalid, "this playlist is in the library already")
     );
   }
 
@@ -218,10 +217,13 @@ pub async fn add(
 
   ensure!(
     current == revision,
-    "the library was changed elsewhere meanwhile (revision {revision} -> {current}); nothing was added. Run it again"
+    fault!(
+      Changed,
+      "the library was changed elsewhere meanwhile (revision {revision} -> {current}); nothing was added. Run it again"
+    )
   );
 
-  let at = run.plan(Entry::new(ASKED, 0, title, vec![]), revision)?;
+  let at = run.plan(planned(title), revision)?;
   let time = playlists::now()?;
 
   if let Err(e) = cli.send("cloud-add", &want.request(revision, time)).await {
@@ -281,25 +283,26 @@ pub async fn add(
 
   if !wrong.is_empty() {
     run.finish(at, &format!("sent, but {}", wrong.join("; ")))?;
-    bail!(
+    bail!(fault!(
+      Unverified,
       "something else in the library is not as before. Stop and look:\n  {}",
       wrong.join("\n  ")
-    );
+    ));
   }
 
   if count == 0 {
     run.finish(at, "sent, nothing new appeared")?;
-    log::warn!(
-      "Apple took the request, but nothing new is in the library (it may be there already)"
+    cli.warn(
+      "Apple took the request, but nothing new is in the library (it may be there already)".into(),
     );
-    return Ok(None);
+    return Ok(());
   }
 
   run.finish(at, "confirmed")?;
 
   log::info!("confirmed: {count} new; every other song and playlist is as before");
 
-  Ok(Some(run.id.clone()))
+  Ok(())
 }
 
 pub fn wrote(entries: &[Entry]) -> bool {
@@ -308,24 +311,58 @@ pub fn wrote(entries: &[Entry]) -> bool {
     .any(|e| e.what.starts_with(ADDED) || e.what == ASKED || e.what == REMOVED)
 }
 
-/// Take out what the run added: entries it made, still the same Apple Music thing, never anything else.
-/// Stars, plays and tag changes on the entries are lost with them. With `force`, songs that are in
-/// playlists by now are taken out all the same.
-pub async fn undo(
+/// Entries that an earlier run added, to be taken out again. Nothing has been sent.
+pub struct Removal {
+  /// The run that added them.
+  id: String,
+  force: bool,
+  revision: u32,
+  items: Vec<Node>,
+  lists: Vec<Node>,
+  /// Id, title, and number in the journal of that run.
+  songs: Vec<(u32, String, usize)>,
+  sets: Vec<(u32, String, usize)>,
+}
+
+impl Removal {
+  /// What will be in the journal.
+  pub fn entries(&self) -> Vec<Entry> {
+    self
+      .sets
+      .iter()
+      .chain(&self.songs)
+      .map(|x| self.entry(x))
+      .collect()
+  }
+
+  fn entry(&self, (song, title, n): &(u32, String, usize)) -> Entry {
+    Entry {
+      undoes: Some(format!("{}:{n}", self.id)),
+      ..Entry::new(REMOVED, *song, title, vec![])
+    }
+  }
+}
+
+/// Work out what the run added and is still there: entries it made, still the same Apple Music
+/// thing, never anything else. Stars, plays and tag changes on the entries are lost with them. With
+/// `force`, songs that are in playlists by now are taken out all the same. None if nothing is left.
+/// Read-only.
+pub async fn plan_undo(
   cli: &StoreClient,
-  history: &Path,
   id: &str,
   entries: &[Entry],
   force: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<Removal>> {
   ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
+    wrote(entries),
+    fault!(Invalid, "run {id} added nothing from Apple Music")
   );
-  ensure!(wrote(entries), "run {id} added nothing from Apple Music");
   ensure!(
     !entries.iter().any(|e| e.what == REMOVED),
-    "run {id} took an addition out; add it again instead"
+    fault!(
+      Invalid,
+      "run {id} took an addition out; add it again instead"
+    )
   );
   let revision = cli.current_revision(0).await?;
   let (lists, items) = (cli.playlists_all().await?, cli.items().await?);
@@ -357,19 +394,25 @@ pub async fn undo(
 
     ensure!(
       same && apples,
-      "{} {:?} is no longer the Apple Music entry this run added; nothing was taken out",
-      e.song,
-      e.title
+      fault!(
+        Invalid,
+        "{} {:?} is no longer the Apple Music entry this run added; nothing was taken out",
+        e.song,
+        e.title
+      )
     );
 
     if kind_song {
       let places = playlists::places(e.song, &lists)?;
       ensure!(
         places.is_empty() || force,
-        "{} {:?} is in {} by now; force it to take it out all the same",
-        e.song,
-        e.title,
-        places.join("; ")
+        fault!(
+          Invalid,
+          "{} {:?} is in {} by now; force it to take it out all the same",
+          e.song,
+          e.title,
+          places.join("; ")
+        )
       );
       songs.push((e.song, e.title.clone(), e.n));
     } else {
@@ -379,34 +422,40 @@ pub async fn undo(
     log::info!("take out {} {:?}", e.song, e.title);
   }
 
-  if songs.is_empty() && sets.is_empty() {
-    return Ok(None);
-  }
+  Ok((!songs.is_empty() || !sets.is_empty()).then(|| Removal {
+    id: id.into(),
+    force,
+    revision,
+    items,
+    lists,
+    songs,
+    sets,
+  }))
+}
 
-  let (before, before_sets) = (rows(&items), rows(&lists));
-  let mut run = Run::begin(history, cli, &items).await?;
+/// Take them out.
+pub async fn remove(cli: &StoreClient, history: &Path, what: Removal) -> Result<()> {
+  let (before, before_sets) = (rows(&what.items), rows(&what.lists));
+  let mut run = Run::begin(history, cli, &what.items).await?;
   let mut current = cli.current_revision(0).await?;
 
   ensure!(
-    current == revision,
-    "the library was changed elsewhere meanwhile; nothing was taken out. Run it again"
+    current == what.revision,
+    fault!(
+      Changed,
+      "the library was changed elsewhere meanwhile; nothing was taken out"
+    )
   );
 
   let mut gone = (BTreeSet::new(), BTreeSet::new());
 
-  for (kind, list) in [(1u8, &sets), (2, &songs)] {
+  for (kind, list) in [(1u8, &what.sets), (2, &what.songs)] {
     if list.is_empty() {
       continue;
     }
 
     let first = run.entries.len();
-    let planned = list
-      .iter()
-      .map(|(i, t, n)| Entry {
-        undoes: Some(format!("{id}:{n}")),
-        ..Entry::new(REMOVED, *i, t, vec![])
-      })
-      .collect();
+    let planned = list.iter().map(|x| what.entry(x)).collect();
     run.plan_all(planned, current, "planned")?;
 
     let places: Vec<usize> = (first..run.entries.len()).collect();
@@ -441,7 +490,7 @@ pub async fn undo(
     wrong = hurt("song", &before, &rows(&cli.items().await?), &gone.0);
 
     // Forced, the playlists the songs were in change too.
-    if !force {
+    if !what.force {
       wrong.extend(hurt(
         "playlist",
         &before_sets,
@@ -459,15 +508,16 @@ pub async fn undo(
 
   if !wrong.is_empty() {
     run.mark(&all, &format!("sent, but {}", wrong.join("; ")))?;
-    bail!(
+    bail!(fault!(
+      Unverified,
       "the library is not as expected. Stop and look:\n  {}",
       wrong.join("\n  ")
-    );
+    ));
   }
 
   run.mark(&all, "confirmed")?;
 
-  Ok(Some(run.id.clone()))
+  Ok(())
 }
 
 #[cfg(test)]
@@ -477,16 +527,21 @@ mod tests {
   /// The recorded request that added an album, apart from its time.
   #[test]
   fn as_recorded() {
-    let got = daap::hex(&Wanted::Album(1388853738).request(0x01312d01, 5)).to_lowercase();
+    let got = daap::hex(&CatalogItem::Album(1388853738).request(0x01312d01, 5)).to_lowercase();
     assert_eq!(
       got,
       "616a4341000000476d737463000000040000000\
             56d6c696400000004000000006d7573720000000401312d016d696b6400000001026d69646100000012616a43490000000a31333838383533373338"
     );
-    assert!(
-      Wanted::read("album:x").is_err()
-        && Wanted::read("playlist:zz").is_err()
-        && Wanted::read("5").is_err()
-    );
+  }
+
+  #[test]
+  fn ids_that_cannot_be() {
+    for bad in ["zz", "pl.", "pl.a b", "5"] {
+      assert!(check(&CatalogItem::Playlist(bad.into())).is_err(), "{bad}");
+    }
+
+    assert!(check(&CatalogItem::Album(0)).is_err());
+    assert!(check(&CatalogItem::Playlist("pl.f4d106fed2bd".into())).is_ok());
   }
 }

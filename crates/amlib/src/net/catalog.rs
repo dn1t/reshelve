@@ -1,6 +1,7 @@
 //! Original artwork from Apple's public catalog. These requests are unsigned and carry only
 //! an album id: no account headers, cookies or tokens.
 
+use crate::error::fault;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Url, redirect};
 use std::time::Duration;
@@ -100,6 +101,7 @@ impl CatalogAlbum {
   }
 }
 
+#[derive(Clone)]
 pub struct Catalog {
   http: Client,
   base: String,
@@ -110,7 +112,10 @@ impl Catalog {
   /// `country` is a two-letter store code such as `us`.
   pub fn new(base: &str, country: &str) -> Result<Self> {
     if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_alphabetic()) {
-      bail!("the country must be a two-letter code such as `us`");
+      bail!(fault!(
+        Invalid,
+        "the country must be a two-letter code such as `us`"
+      ));
     }
 
     let http = Client::builder()
@@ -132,7 +137,13 @@ impl Catalog {
     let song = json["results"]
       .as_array()
       .and_then(|r| r.iter().find(|r| r["trackId"].as_u64() == Some(id)))
-      .ok_or_else(|| anyhow!("song {id} is not in the {:?} catalog", self.country))?;
+      .ok_or_else(|| {
+        fault!(
+          NotFound,
+          "song {id} is not in the {:?} catalog",
+          self.country
+        )
+      })?;
     let text = |k: &str| song[k].as_str().unwrap_or("?").to_string();
 
     Ok(CatalogSong {
@@ -154,7 +165,7 @@ impl Catalog {
       .context("catalog lookup failed")?;
 
     if !resp.status().is_success() {
-      bail!("catalog lookup: HTTP {}", resp.status());
+      bail!(fault!(Rejected, "catalog lookup: HTTP {}", resp.status()));
     }
 
     Ok(serde_json::from_slice(&resp.bytes().await?)?)
@@ -193,7 +204,7 @@ impl Catalog {
       .context("catalog search failed")?;
 
     if !resp.status().is_success() {
-      bail!("catalog search: HTTP {}", resp.status());
+      bail!(fault!(Rejected, "catalog search: HTTP {}", resp.status()));
     }
 
     let json: serde_json::Value = serde_json::from_slice(&resp.bytes().await?)?;
@@ -204,8 +215,8 @@ impl Catalog {
     Ok(results.iter().map(CatalogAlbum::read).collect())
   }
 
-  /// (album title, full-size artwork URL) for a catalog album id.
-  pub async fn artwork(&self, album_id: u64) -> Result<(String, Url)> {
+  /// The address of the full-size artwork of a catalog album.
+  pub async fn artwork(&self, album_id: u64) -> Result<Url> {
     let json = self.lookup(album_id).await?;
     let album = json["results"]
       .as_array()
@@ -213,11 +224,17 @@ impl Catalog {
         r.iter()
           .find(|r| r["collectionId"].as_u64() == Some(album_id))
       })
-      .ok_or_else(|| anyhow!("album {album_id} is not in the {:?} catalog", self.country))?;
+      .ok_or_else(|| {
+        fault!(
+          NotFound,
+          "album {album_id} is not in the {:?} catalog",
+          self.country
+        )
+      })?;
 
     let thumb = album["artworkUrl100"]
       .as_str()
-      .ok_or_else(|| anyhow!("album has no artwork"))?;
+      .ok_or_else(|| fault!(NotFound, "album has no artwork"))?;
     let (stem, _) = thumb
       .rsplit_once('/')
       .ok_or_else(|| anyhow!("odd artwork URL"))?;
@@ -229,10 +246,7 @@ impl Catalog {
       bail!("refusing artwork from unexpected host {host:?}");
     }
 
-    Ok((
-      album["collectionName"].as_str().unwrap_or("?").to_string(),
-      url,
-    ))
+    Ok(url)
   }
 
   pub async fn download(&self, url: Url) -> Result<Vec<u8>> {
@@ -244,7 +258,7 @@ impl Catalog {
       .context("artwork download failed")?;
 
     if !resp.status().is_success() {
-      bail!("artwork download: HTTP {}", resp.status());
+      bail!(fault!(Rejected, "artwork download: HTTP {}", resp.status()));
     }
     if resp.content_length().is_some_and(|n| n > MAX_IMAGE as u64) {
       bail!("artwork is implausibly large");

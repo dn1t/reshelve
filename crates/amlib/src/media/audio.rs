@@ -2,6 +2,7 @@
 //! the untouched audio with the tags stripped, which is what Music.app sends too.
 //! DRM-protected or purchased (`pinf`/`sinf`) files are refused; nothing here decrypts.
 
+use crate::error::fault;
 use crate::wire::codec;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -79,6 +80,7 @@ pub struct Gapless {
   pub samples: u64,
 }
 
+#[derive(Clone)]
 pub struct Song {
   pub tags: Tags,
   pub codec: Codec,
@@ -135,7 +137,10 @@ impl Song {
     } else if b.starts_with(b"ID3") || mp3::Frame::at(b, 0).is_some() {
       mp3::load(b)
     } else {
-      bail!("only MP3 and M4A (AAC or Apple Lossless) files are supported")
+      bail!(fault!(
+        Media,
+        "only MP3 and M4A (AAC or Apple Lossless) files are supported"
+      ))
     }
   }
 
@@ -266,7 +271,10 @@ impl Converter {
       .is_ok_and(|o| o.status.success());
 
     if !there {
-      bail!("music upload needs ffmpeg on this system; install it and make sure it is on the PATH");
+      bail!(fault!(
+        Media,
+        "music upload needs ffmpeg on this system; install it and make sure it is on the PATH"
+      ));
     }
 
     Ok(Self::Ffmpeg)
@@ -468,7 +476,7 @@ mod mp3 {
           i + f.size == b.len() || Frame::at(b, i + f.size).is_some_and(|g| g.rate == f.rate)
         })
       })
-      .ok_or_else(|| anyhow!("no MP3 audio found"))?;
+      .ok_or_else(|| fault!(Media, "no MP3 audio found"))?;
     let first = Frame::at(b, start).expect("checked above");
     let info = start + 4 + first.side;
     let has_info = matches!(b.get(info..info + 4), Some(b"Xing" | b"Info"))
@@ -478,7 +486,10 @@ mod mp3 {
 
     while let Some(f) = Frame::at(b, end).filter(|f| end + f.size <= b.len()) {
       if f.rate != first.rate {
-        bail!("the sample rate changes inside the file; not supported");
+        bail!(fault!(
+          Media,
+          "the sample rate changes inside the file; not supported"
+        ));
       }
 
       if ten.is_none() && samples * 1000 >= u64::from(f.rate) * 10_000 {
@@ -499,11 +510,15 @@ mod mp3 {
       .any(|t| tail.starts_with(t));
 
     if !is_tag && tail.len() > first.size.max(1441) && tail.iter().any(|x| *x != 0) {
-      bail!("damaged MP3: lost sync {} bytes before the end", tail.len());
+      bail!(fault!(
+        Media,
+        "damaged MP3: lost sync {} bytes before the end",
+        tail.len()
+      ));
     }
 
     if samples == 0 {
-      bail!("no MP3 audio found");
+      bail!(fault!(Media, "no MP3 audio found"));
     }
 
     let clean = b[start..end].to_vec();
@@ -763,7 +778,7 @@ mod mp4 {
         .checked_add(size)
         .filter(|_| size >= head)
         .and_then(|end| b.get(at + head..end))
-        .ok_or_else(|| anyhow!("damaged M4A: bad atom size"))?;
+        .ok_or_else(|| fault!(Media, "damaged M4A: bad atom size"))?;
       out.push(Atom {
         kind: b[at + 4..at + 8].try_into()?,
         at,
@@ -782,7 +797,7 @@ mod mp4 {
         .into_iter()
         .find(|a| a.kind == **kind)
         .map(|a| a.body)
-        .ok_or_else(|| anyhow!("M4A has no {} atom", String::from_utf8_lossy(*kind)))
+        .ok_or_else(|| fault!(Media, "M4A has no {} atom", String::from_utf8_lossy(*kind)))
     })
   }
 
@@ -796,7 +811,8 @@ mod mp4 {
       let mut found = top.iter().filter(|a| a.kind == *kind);
       match (found.next(), found.next()) {
         (Some(a), None) => Ok(a),
-        _ => Err(anyhow!(
+        _ => Err(fault!(
+          Media,
           "M4A needs exactly one {} atom",
           String::from_utf8_lossy(kind)
         )),
@@ -804,7 +820,7 @@ mod mp4 {
     };
 
     if top.iter().any(|a| &a.kind == b"moof") {
-      bail!("fragmented M4A is not supported");
+      bail!(fault!(Media, "fragmented M4A is not supported"));
     }
 
     let (ftyp, moov, mdat) = (only(b"ftyp")?, only(b"moov")?, only(b"mdat")?);
@@ -813,14 +829,15 @@ mod mp4 {
       .filter(|a| &a.kind == b"trak")
       .collect();
     let [trak] = &traks[..] else {
-      bail!(
+      bail!(fault!(
+        Media,
         "M4A has {} tracks; only plain one-track audio is supported",
         traks.len()
-      );
+      ));
     };
 
     if child(trak.body, &[b"mdia", b"hdlr"])?.get(8..12) != Some(b"soun") {
-      bail!("not an audio file");
+      bail!(fault!(Media, "not an audio file"));
     }
 
     let stbl = child(trak.body, &[b"mdia", b"minf", b"stbl"])?;
@@ -831,16 +848,20 @@ mod mp4 {
       || top.iter().any(|a| &a.kind == b"pssh")
       || atoms(moov.body)?.iter().any(|a| &a.kind == b"pssh")
     {
-      bail!("this file is DRM-protected or store-purchased; refusing to touch it");
+      bail!(fault!(
+        Media,
+        "this file is DRM-protected or store-purchased; refusing to touch it"
+      ));
     }
 
     let codec = match stsd.get(12..16) {
       Some(b"mp4a") => Codec::Aac,
       Some(b"alac") => Codec::Alac,
-      other => bail!(
+      other => bail!(fault!(
+        Media,
         "unsupported audio codec {:?}",
         other.map(String::from_utf8_lossy)
-      ),
+      )),
     };
 
     let mdhd = child(trak.body, &[b"mdia", b"mdhd"])?;
@@ -859,12 +880,12 @@ mod mp4 {
       .iter()
       .map(|r| r.start)
       .min()
-      .ok_or_else(|| anyhow!("no audio samples"))?;
+      .ok_or_else(|| fault!(Media, "no audio samples"))?;
     let end = samples.iter().map(|r| r.end).max().unwrap_or(start);
     let head = mdat.size - mdat.body.len();
 
     if start < mdat.at + head || end > mdat.at + mdat.size {
-      bail!("damaged M4A: audio lies outside mdat");
+      bail!(fault!(Media, "damaged M4A: audio lies outside mdat"));
     }
 
     let ten = ten_seconds(stbl, rate)?
@@ -935,7 +956,7 @@ mod mp4 {
     let sizes: Vec<usize> = match be32(stsz, 4) {
       Some(0) => table(stsz, 8, 4)?.map(|c| be32(c, 0).unwrap()).collect(),
       Some(n) => vec![n; be32(stsz, 8).filter(|c| *c < 1 << 26).context("bad stsz")?],
-      None => bail!("damaged M4A: stsz"),
+      None => bail!(fault!(Media, "damaged M4A: stsz")),
     };
 
     let chunks: Vec<usize> = match child(stbl, &[b"stco"]) {
@@ -965,7 +986,7 @@ mod mp4 {
     }
 
     if sizes.next().is_some() {
-      bail!("damaged M4A: samples without a chunk");
+      bail!(fault!(Media, "damaged M4A: samples without a chunk"));
     }
 
     Ok(out)

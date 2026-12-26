@@ -1,6 +1,7 @@
 //! Which files an upload takes: songs named one by one, or every song in a folder, and the
 //! cover that goes with each.
 
+use crate::error::fault;
 use crate::media::audio::{Codec, Song};
 use crate::net::courier::Image;
 use anyhow::{Context, Result, bail};
@@ -15,7 +16,7 @@ const OTHER_AUDIO: [&str; 14] = [
 /// Names of cover images, best first.
 const COVER_NAMES: [&str; 4] = ["cover", "folder", "front", "album"];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Found {
   pub songs: Vec<(PathBuf, Song)>,
   /// Files left out because another has the same audio: (left out, kept).
@@ -56,15 +57,16 @@ impl Found {
     }
 
     if !bad.is_empty() {
-      bail!(
+      bail!(fault!(
+        Media,
         "{} file(s) cannot be uploaded, so nothing was sent:\n  {}",
         bad.len(),
         bad.join("\n  ")
-      );
+      ));
     }
 
     if found.songs.is_empty() {
-      bail!("no MP3 or M4A files there");
+      bail!(fault!(Media, "no MP3 or M4A files there"));
     }
 
     // Album order; files without numbers stay in name order.
@@ -148,23 +150,23 @@ impl Found {
 
   /// Group the songs by the cover they get: `given` for all, else the picture inside the file,
   /// else the image in its folder or a folder above it (within the one named).
-  pub fn covers(&self, given: Option<&Path>) -> Result<Vec<Cover>> {
+  pub fn covers(&self, given: Option<&Image>) -> Result<Vec<Cover>> {
     let mut out: Vec<Cover> = Vec::new();
 
     for (i, (path, song)) in self.songs.iter().enumerate() {
       let inside = || match &song.tags.picture[..] {
         [] => None,
-        p => Image::from_bytes(p.to_vec())
+        p => Image::read(p.to_vec())
           .map_err(|e| log::warn!("ignoring the picture in {}: {e:#}", path.display()))
           .ok(),
       };
 
-      let (image, from) = if let Some(p) = given {
-        (Image::load(p)?, p.display().to_string())
+      let image = if let Some(image) = given {
+        image.clone()
       } else if let Some(image) = inside() {
-        (image, "inside the file".to_string())
+        image
       } else if let Some((_, p)) = path.ancestors().skip(1).find_map(|d| self.images.get(d)) {
-        (Image::load(p)?, p.display().to_string())
+        Image::load(p)?
       } else {
         continue;
       };
@@ -173,7 +175,6 @@ impl Found {
         Some(c) => c.songs.push(i),
         None => out.push(Cover {
           image,
-          from,
           songs: vec![i],
         }),
       }
@@ -185,7 +186,6 @@ impl Found {
 
 pub struct Cover {
   pub image: Image,
-  pub from: String,
   /// Positions in the list of songs.
   pub songs: Vec<usize>,
 }

@@ -8,6 +8,9 @@
 //!
 //! `mikd` is 1 playlist, 2 song, 6 artist, 7 album. A place id is a new UUID each time; the server refuses one it has.
 
+use crate::edit::Love;
+use crate::error::fault;
+use crate::library::{Item, PlaylistId, SongId};
 use crate::net::client::{StoreClient, listed};
 use crate::ops::history::{Change, Entry, Run, same};
 use crate::ops::playlists::now;
@@ -24,10 +27,13 @@ const LOVE: &str = "love of";
 const TAPS: [(&str, u8); 3] = [("open", 3), ("play", 1), ("shuffle", 2)];
 
 /// What a tap on a pin does.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Tap {
+  /// Show it.
   Open,
+  /// Play it.
   Play,
+  /// Play it in random order.
   Shuffle,
 }
 
@@ -39,33 +45,24 @@ impl Tap {
       Tap::Shuffle => 2,
     }
   }
-}
 
-/// Love it, dislike it ("Suggest Less"), or neither.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Love {
-  Loved,
-  Disliked,
-  Neither,
-}
-
-impl Love {
-  fn code(self) -> u8 {
-    match self {
-      Love::Loved => 2,
-      Love::Disliked => 3,
-      Love::Neither => 1,
-    }
+  pub(crate) fn from_code(code: u8) -> Option<Self> {
+    [Tap::Open, Tap::Play, Tap::Shuffle]
+      .into_iter()
+      .find(|t| t.code() == code)
   }
 }
 
-/// What to do about a thing's pin.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// What to do about the pin of something.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PinAction {
-  /// At the end; a pin that is there gets the new tap.
+  /// Pin it, at the end. If it is pinned already, it only gets the new tap; None leaves that as it
+  /// is, or [`Tap::Open`] for a new pin.
   Pin(Option<Tap>),
   Unpin,
+  /// Move its pin to the front.
   First,
+  /// Move its pin to the end.
   Last,
 }
 
@@ -157,15 +154,14 @@ struct Target {
   row: Vec<Node>,
 }
 
-/// `typed` is `song:ID`, `playlist:ID`, or `album:ID` and `artist:ID` with the id of any song of it.
-async fn find(cli: &StoreClient, typed: &str, items: &[Node]) -> Result<Target> {
-  let bad = || anyhow!("a thing is song:ID, album:ID, artist:ID or playlist:ID, not {typed:?}");
-  let (word, id) = typed.split_once(':').ok_or_else(bad)?;
-  let kind = [1, 2, 6, 7]
-    .into_iter()
-    .find(|k| kind_name(*k) == word)
-    .ok_or_else(bad)?;
-  let id: u32 = id.parse().map_err(|_| bad())?;
+async fn find(cli: &StoreClient, item: Item, items: &[Node]) -> Result<Target> {
+  let (kind, id) = match item {
+    Item::Playlist(id) => (1, id.0),
+    Item::Song(id) => (2, id.0),
+    Item::Artist(song) => (6, song.0),
+    Item::Album(song) => (7, song.0),
+  };
+  let word = kind_name(kind);
   let mut thing = Thing {
     kind,
     key: id.to_be_bytes().into(),
@@ -175,18 +171,21 @@ async fn find(cli: &StoreClient, typed: &str, items: &[Node]) -> Result<Target> 
     let song = listed(items)
       .into_iter()
       .find(|r| own(r, "miid") == thing.key)
-      .ok_or_else(|| anyhow!("song {id} is not in this library"))?;
+      .ok_or_else(|| fault!(NotFound, "song {id} is not in this library"))?;
     thing.key = own(song, key_code(kind));
-    ensure!(!thing.key.is_empty(), "song {id} is on no {word}");
+    ensure!(
+      !thing.key.is_empty(),
+      fault!(Invalid, "song {id} is on no {word}")
+    );
   }
 
   let nodes = listing(cli, kind).await?;
   let row = thing
     .row(&nodes)
-    .ok_or_else(|| anyhow!("there is no {word} {id} in this library"))?;
+    .ok_or_else(|| fault!(NotFound, "there is no {word} {id} in this library"))?;
   ensure!(
     kind != 1 || own(row, "aePK") != [4],
-    "{id} is a folder, which cannot be loved or pinned"
+    fault!(Invalid, "{id} is a folder, which cannot be loved or pinned")
   );
 
   let name = own(
@@ -204,6 +203,29 @@ async fn find(cli: &StoreClient, typed: &str, items: &[Node]) -> Result<Target> 
     name: String::from_utf8_lossy(&name).into_owned(),
     row: row.to_vec(),
   })
+}
+
+/// What a pinned thing is in this library; None if it is not there.
+pub fn item(thing: &Thing, items: &[Node]) -> Option<Item> {
+  if let (1 | 2, Ok(id)) = (thing.kind, <[u8; 4]>::try_from(&thing.key[..])) {
+    let id = u32::from_be_bytes(id);
+
+    return Some(match thing.kind {
+      1 => Item::Playlist(PlaylistId(id)),
+      _ => Item::Song(SongId(id)),
+    });
+  }
+
+  let song = listed(items)
+    .into_iter()
+    .find(|r| own(r, key_code(thing.kind)) == thing.key)?;
+  let id = SongId(daap::find_u32(song, "miid")?);
+
+  match thing.kind {
+    6 => Some(Item::Artist(id)),
+    7 => Some(Item::Album(id)),
+    _ => None,
+  }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -382,6 +404,55 @@ fn same_love(a: &[u8], b: &[u8]) -> bool {
   love_name(a) == love_name(b)
 }
 
+/// A change of love or pins, worked out and not sent.
+pub struct Plan {
+  pub entry: Entry,
+  work: Work,
+}
+
+enum Work {
+  Love(Thing),
+  Pins { old: Vec<Pin>, want: Vec<Pin> },
+}
+
+/// Send a plan as a run of its own. `items` is the library as it is.
+pub async fn apply(cli: &StoreClient, history: &Path, items: &[Node], plan: Plan) -> Result<()> {
+  match plan.work {
+    Work::Love(thing) => send_love(cli, history, items, &thing, plan.entry).await,
+    Work::Pins { old, want } => send_pins(cli, history, items, &old, &want, plan.entry).await,
+  }
+}
+
+/// The love of one thing, unless it is so already.
+fn love_plan(thing: Thing, entry: Entry) -> Option<Plan> {
+  let change = &entry.changes[0];
+  let same = same_love(&change.old, change.new.as_deref().unwrap_or_default());
+
+  (!same).then_some(Plan {
+    entry,
+    work: Work::Love(thing),
+  })
+}
+
+/// Another list of pins, unless it is the same one.
+fn pins_plan(old: Vec<Pin>, want: Vec<Pin>, mut entry: Entry) -> Option<Plan> {
+  if steps(&old, &want).is_empty() {
+    return None;
+  }
+
+  entry.changes = vec![Change {
+    code: PINS.into(),
+    old: pack(&old),
+    new: Some(pack(&want)),
+    after: None,
+  }];
+
+  Some(Plan {
+    entry,
+    work: Work::Pins { old, want },
+  })
+}
+
 /// Send the love of one thing, and read it back.
 async fn send_love(
   cli: &StoreClient,
@@ -389,24 +460,9 @@ async fn send_love(
   items: &[Node],
   thing: &Thing,
   e: Entry,
-) -> Result<Option<String>> {
+) -> Result<()> {
   let change = &e.changes[0];
   let new = change.new.clone().unwrap_or_default();
-
-  if same_love(&change.old, &new) {
-    log::info!(
-      "{} {:?} is already {}",
-      kind_name(thing.kind),
-      e.title,
-      love_name(&new)
-    );
-    return Ok(None);
-  }
-
-  ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
-  );
 
   log::info!(
     "{} {:?}: {} -> {}",
@@ -453,16 +509,17 @@ async fn send_love(
     if same_love(&seen, &new) {
       run.entries[at].changes[0].after = Some(seen);
       run.finish(at, "confirmed")?;
-      return Ok(Some(run.id.clone()));
+      return Ok(());
     }
   }
 
   run.finish(at, &format!("sent, but it is {}", love_name(&seen)))?;
-  bail!(
+  bail!(fault!(
+    Unverified,
     "the server said yes, but it is {}, not {}",
     love_name(&seen),
     love_name(&new)
-  )
+  ))
 }
 
 /// Turn the pins into `want`, one request at a time, and read them back.
@@ -472,30 +529,19 @@ async fn send_pins(
   items: &[Node],
   old: &[Pin],
   want: &[Pin],
-  mut e: Entry,
-) -> Result<Option<String>> {
+  e: Entry,
+) -> Result<()> {
   let todo = steps(old, want);
-  if todo.is_empty() {
-    return Ok(None);
-  }
-
-  ensure!(
-    !cli.is_dry_run(),
-    "this client is a dry run, so nothing can be sent"
-  );
   log::info!("pins: {} -> {}", show(&pack(old)), show(&pack(want)));
-  e.changes = vec![Change {
-    code: PINS.into(),
-    old: pack(old),
-    new: Some(pack(want)),
-    after: None,
-  }];
 
   let mut run = Run::begin(history, cli, items).await?;
   let mut revision = cli.current_revision(0).await?;
   ensure!(
     pins(cli).await?.0 == old,
-    "the pins were changed elsewhere meanwhile; nothing was sent. Run it again"
+    fault!(
+      Changed,
+      "the pins were changed elsewhere meanwhile; nothing was sent. Run it again"
+    )
   );
 
   let at = run.plan(e, revision)?;
@@ -532,27 +578,27 @@ async fn send_pins(
 
   if seen != want {
     run.finish(at, "sent, but the pins are not as they should be")?;
-    bail!(
+    bail!(fault!(
+      Unverified,
       "the pins are {}, not {}",
       show(&pack(&seen)),
       show(&pack(want))
-    );
+    ));
   }
 
   run.finish(at, "confirmed")?;
 
-  Ok(Some(run.id.clone()))
+  Ok(())
 }
 
-/// Love, dislike or neither. Returns the run's name; None if it was so already.
-pub async fn set_love(
+/// Work out what loving, disliking or neither would change; None if it is so already. Read-only.
+pub async fn plan_love(
   cli: &StoreClient,
-  history: &Path,
-  thing: &str,
+  items: &[Node],
+  item: Item,
   love: Love,
-) -> Result<Option<String>> {
-  let items = cli.items().await?;
-  let t = find(cli, thing, &items).await?;
+) -> Result<Option<Plan>> {
+  let t = find(cli, item, items).await?;
   let changes = love_changes(&t.thing, own(&t.row, "aels"), vec![love.code()]);
   let entry = Entry::new(
     &format!("{LOVE} {}", kind_name(t.thing.kind)),
@@ -561,7 +607,7 @@ pub async fn set_love(
     changes,
   );
 
-  send_love(cli, history, &items, &t.thing, entry).await
+  Ok(love_plan(t.thing, entry))
 }
 
 /// The pins as they would be after `action` on `thing`. `name` is what it is called.
@@ -579,14 +625,17 @@ fn arrange(
     (PinAction::Pin(tap), None) => {
       ensure!(
         old.len() < most,
-        "there are {most} pins already, which is as many as Apple allows; unpin one first"
+        fault!(
+          Invalid,
+          "there are {most} pins already, which is as many as Apple allows; unpin one first"
+        )
       );
       want.push(Pin {
         thing: thing.clone(),
         tap: tap.unwrap_or(Tap::Open).code(),
       });
     }
-    (_, None) => bail!("{name:?} is not pinned"),
+    (_, None) => bail!(fault!(Invalid, "{name:?} is not pinned")),
     (PinAction::Unpin, Some(at)) => drop(want.remove(at)),
     (PinAction::First, Some(at)) => want[..=at].rotate_right(1),
     (PinAction::Last, Some(at)) => want[at..].rotate_left(1),
@@ -595,20 +644,19 @@ fn arrange(
   Ok(want)
 }
 
-/// Pin, unpin or move a pin. Returns the run's name; None if there was nothing to change.
-pub async fn change_pins(
+/// Work out what pinning, unpinning or moving a pin would change; None if nothing. Read-only.
+pub async fn plan_pin(
   cli: &StoreClient,
-  history: &Path,
-  thing: &str,
+  items: &[Node],
+  item: Item,
   action: PinAction,
-) -> Result<Option<String>> {
-  let items = cli.items().await?;
-  let t = find(cli, thing, &items).await?;
+) -> Result<Option<Plan>> {
+  let t = find(cli, item, items).await?;
   let (old, most) = pins(cli).await?;
   let want = arrange(&old, most, &t.thing, &t.name, action)?;
   let entry = Entry::new(&format!("pins: {}", action.name()), t.id, &t.name, vec![]);
 
-  send_pins(cli, history, &items, &old, &want, entry).await
+  Ok(pins_plan(old, want, entry))
 }
 
 /// The love, and the server's id of the thing, which stays as it is.
@@ -637,18 +685,20 @@ pub fn wrote(entries: &[Entry]) -> bool {
     .any(|e| e.what.starts_with(LOVE) || e.what.starts_with(PINS))
 }
 
-/// Take back a run of this module; each has one write.
+/// Work out how to take back a run of this module; each has one write. None if it is taken back
+/// already. Read-only.
 pub async fn undo(
   cli: &StoreClient,
-  history: &Path,
   id: &str,
   entries: &[Entry],
   force: bool,
-) -> Result<Option<String>> {
-  ensure!(wrote(entries), "run {id} changed no love or pins");
-  let damaged = || anyhow!("run {id} is damaged");
+) -> Result<Option<Plan>> {
+  ensure!(
+    wrote(entries),
+    fault!(Invalid, "run {id} changed no love or pins")
+  );
+  let damaged = || fault!(Storage, "run {id} is damaged");
   let e = entries.first().ok_or_else(damaged)?;
-  let items = cli.items().await?;
   let mut undone = Entry::new(&e.what, e.song, &e.title, vec![]);
 
   undone.undoes = Some(format!("{id}:{}", e.n));
@@ -664,10 +714,13 @@ pub async fn undo(
     let (is, _) = pins(cli).await?;
     ensure!(
       is == meant || is == was || force,
-      "the pins were changed after this write: they are {}. Force it to put the old ones back anyway",
-      show(&pack(&is))
+      fault!(
+        Invalid,
+        "the pins were changed after this write: they are {}. Force it to put the old ones back anyway",
+        show(&pack(&is))
+      )
     );
-    return send_pins(cli, history, &items, &is, &was, undone).await;
+    return Ok(pins_plan(is, was, undone));
   }
 
   let kind = [1, 2, 6, 7]
@@ -682,14 +735,17 @@ pub async fn undo(
   let nodes = listing(cli, kind).await?;
   let row = thing
     .row(&nodes)
-    .ok_or_else(|| anyhow!("{:?} is no longer in the library", e.title))?;
+    .ok_or_else(|| fault!(NotFound, "{:?} is no longer in the library", e.title))?;
   let is = own(row, "aels");
 
   ensure!(
     same_love(&is, new) || same_love(&is, &change.old) || force,
-    "{:?} is now {}, changed after this write; forcing puts the old value back anyway",
-    e.title,
-    love_name(&is)
+    fault!(
+      Invalid,
+      "{:?} is now {}, changed after this write; forcing puts the old value back anyway",
+      e.title,
+      love_name(&is)
+    )
   );
 
   let old = if same(&change.old, &[]) {
@@ -699,7 +755,7 @@ pub async fn undo(
   };
 
   undone.changes = love_changes(&thing, is, old);
-  send_love(cli, history, &items, &thing, undone).await
+  Ok(love_plan(thing, undone))
 }
 
 #[cfg(test)]

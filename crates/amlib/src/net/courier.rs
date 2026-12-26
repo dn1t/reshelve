@@ -9,8 +9,9 @@
 //! The control flow follows RunAssetUploadStateMachine in AMPLibraryAgent (states 5-9): any
 //! reply may say all-work-completed early, and any may carry an `error`.
 
-use crate::auth::RequestSigner;
+use crate::error::{self, fault};
 use crate::net::client::check_url;
+use crate::signer::Signing;
 use crate::wire::codec;
 use crate::wire::plist::{self, Value, dict, s};
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,10 +33,11 @@ fn put_timeout(bytes: usize) -> Duration {
   PUT_TIMEOUT.max(Duration::from_secs(bytes as u64 / 50_000))
 }
 
+/// A JPEG or PNG picture to use as a cover, best a square one.
 #[derive(Clone)]
 pub struct Image {
-  pub bytes: Vec<u8>,
-  pub kind: &'static str,
+  pub(crate) bytes: Vec<u8>,
+  kind: &'static str,
   /// What it is for the server: "artwork" or "lyrics".
   asset: &'static str,
   /// What the server calls the job: "upload-track", or "upload-playlist" for a playlist's photo.
@@ -44,19 +46,40 @@ pub struct Image {
   sha256: Vec<u8>,
 }
 
+impl std::fmt::Debug for Image {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "Image({}, {} bytes)", self.kind, self.bytes.len())
+  }
+}
+
 impl Image {
-  pub fn load(path: &Path) -> Result<Self> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    Self::from_bytes(bytes)
+  /// The picture in a file.
+  pub fn open(path: impl AsRef<Path>) -> error::Result<Self> {
+    Ok(Self::load(path.as_ref())?)
   }
 
-  pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+  /// A picture that is in memory.
+  pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> error::Result<Self> {
+    Ok(Self::read(bytes.into())?)
+  }
+
+  /// The file's content.
+  pub fn bytes(&self) -> &[u8] {
+    &self.bytes
+  }
+
+  pub(crate) fn load(path: &Path) -> Result<Self> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Self::read(bytes)
+  }
+
+  pub(crate) fn read(bytes: Vec<u8>) -> Result<Self> {
     let kind = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
       "JPEG"
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
       "PNG"
     } else {
-      bail!("cover must be a JPEG or PNG file");
+      bail!(fault!(Media, "cover must be a JPEG or PNG file"));
     };
 
     Ok(Self::asset(bytes, kind, "artwork"))
@@ -75,7 +98,7 @@ impl Image {
   }
 
   /// The same picture with a comment in the file, so that the server takes it for a new one.
-  pub fn stamped(&self, note: &str) -> Self {
+  pub(crate) fn stamped(&self, note: &str) -> Self {
     let mut bytes = self.bytes.clone();
 
     if self.kind == "PNG" {
@@ -104,25 +127,15 @@ impl Image {
   }
 
   /// The same picture for a playlist [binary: AddPlaylistArtworkOperation on Android, CloudAssetUpload on the Mac].
-  pub fn for_playlist(mut self) -> Self {
+  pub(crate) fn for_playlist(mut self) -> Self {
     self.action = "upload-playlist";
     self
   }
 
-  /// Lyrics for a song that is in the library already: Apple's client sends them as it sends a cover.
-  pub fn lyrics(text: &str) -> Result<Self> {
-    anyhow::ensure!(!text.trim().is_empty(), "the lyrics are empty");
-    Ok(Self::asset(
-      text.replace("\r\n", "\n").into_bytes(),
-      "lyrics",
-      "lyrics",
-    ))
-  }
-
-  pub fn md5_hex(&self) -> String {
+  pub(crate) fn md5_hex(&self) -> String {
     codec::hex_upper(&self.md5)
   }
-  pub fn sha256_hex(&self) -> String {
+  pub(crate) fn sha256_hex(&self) -> String {
     codec::hex_upper(&self.sha256)
   }
   fn md5_base64(&self) -> String {
@@ -130,49 +143,80 @@ impl Image {
   }
 }
 
-/// The library registration SGCourier keys jobs on. `cuid`/`troveid` are assigned to a client
-/// library when it is added to the account, NOT random per run, so they are loaded from a
-/// private file rather than generated.
+/// Which registered library covers, photos and uploads come from.
+///
+/// Apple assigns this to a computer when Music or iTunes joins the account, so it has to be taken from
+/// such an installation; making one up does not work. It is text with a `name=value` on each line:
+/// `dsid`, `cuid`, `troveid`, `itunes-platform` and `itunes-version`. Uploads also need
+/// `user-agent`, `storefront-client` and `x-apple-tz` of the Windows client, and use its
+/// `persistent-library-id` if it is there. All of it is private to the account.
 #[derive(Clone)]
-pub struct Ids {
+pub struct Identity {
   dsid: i64,
-  pub cuid: String,
-  pub troveid: String,
-  pub platform: String,
-  pub version: String,
+  pub(crate) cuid: String,
+  pub(crate) troveid: String,
+  pub(crate) platform: String,
+  pub(crate) version: String,
   /// The Windows library's own id, sent with an upload.
-  pub library: Option<String>,
+  pub(crate) library: Option<String>,
   /// The Windows client's own headers, which an upload has to carry.
   desktop: Option<Desktop>,
 }
 
 #[derive(Clone)]
-struct Desktop {
+pub(crate) struct Desktop {
   user_agent: String,
   /// What follows the country in X-Apple-Store-Front, e.g. `13,42`.
   storefront: String,
   timezone: String,
 }
 
-impl Ids {
-  pub fn load(path: &Path) -> Result<Self> {
+impl std::fmt::Debug for Identity {
+  /// Without what is in it, which is private.
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Identity").finish_non_exhaustive()
+  }
+}
+
+impl Identity {
+  /// Read it from a file; see [`Identity`] for what is in there.
+  pub fn open(path: impl AsRef<Path>) -> error::Result<Self> {
+    let path = path.as_ref();
     let text = std::fs::read_to_string(path)
-      .with_context(|| format!("reading courier ids from {}", path.display()))?;
-    Self::parse(&text)
+      .with_context(|| format!("reading the identity from {}", path.display()))?;
+
+    Ok(Self::read(&text)?)
   }
 
-  pub fn parse(text: &str) -> Result<Self> {
+  /// The same from text.
+  pub fn parse(text: &str) -> error::Result<Self> {
+    Ok(Self::read(text)?)
+  }
+
+  /// Fails if it lacks what only uploads need.
+  pub(crate) fn for_uploads(&self) -> Result<&Desktop> {
+    self.desktop.as_ref().ok_or_else(|| {
+      fault!(
+        Invalid,
+        "the identity needs user-agent=, storefront-client= and x-apple-tz= for uploads"
+      )
+    })
+  }
+
+  fn read(text: &str) -> Result<Self> {
     let map: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
     let get = |k: &str| {
       map
         .get(k)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("courier ids file is missing {k}="))
+        .ok_or_else(|| fault!(Invalid, "the identity is missing {k}="))
     };
 
     Ok(Self {
-      dsid: get("dsid")?.parse().context("dsid is not a number")?,
+      dsid: get("dsid")?
+        .parse()
+        .map_err(|_| fault!(Invalid, "dsid is not a number"))?,
       cuid: get("cuid")?,
       troveid: get("troveid")?,
       platform: get("itunes-platform")?,
@@ -193,7 +237,7 @@ impl Ids {
     })
   }
 
-  pub fn dsid(&self) -> i64 {
+  pub(crate) fn dsid(&self) -> i64 {
     self.dsid
   }
 
@@ -214,7 +258,7 @@ impl Ids {
     v
   }
 
-  pub fn negotiate_body(&self, cloud_id: u32, img: &Image) -> Value {
+  fn negotiate_body(&self, cloud_id: u32, img: &Image) -> Value {
     self.envelope(Some(dict([
       (
         img.asset,
@@ -294,7 +338,7 @@ fn finished(reply: &Value, cloud_id: u32) -> Result<bool> {
     .find_map(|a| int(a).filter(|e| *e != 200));
 
   match own.or(overall.filter(|e| *e != 0 && *e != 200)) {
-    Some(e) => bail!("server reported error {e} for this"),
+    Some(e) => bail!(fault!(Rejected, "server reported error {e} for this")),
     None => Ok(done),
   }
 }
@@ -423,25 +467,19 @@ fn signing_url(url: &Url, service: &str, action: &str) -> Url {
   plain
 }
 
-pub struct Courier<'a> {
+#[derive(Clone)]
+pub struct Courier {
   http: Client,
   base: String,
-  pub ids: Ids,
-  signer: &'a dyn RequestSigner,
-  gzip: bool,
+  pub ids: Identity,
+  signer: Signing,
   /// How long one track may take before giving up. Apple's client waits forever.
   patience: Duration,
   desktop: Option<Desktop>,
 }
 
-impl<'a> Courier<'a> {
-  pub fn new(
-    base: &str,
-    ids: Ids,
-    signer: &'a dyn RequestSigner,
-    gzip: bool,
-    patience: Duration,
-  ) -> Result<Self> {
+impl Courier {
+  pub fn new(base: &str, ids: Identity, signer: Signing, patience: Duration) -> Result<Self> {
     let http = Client::builder()
       .user_agent(USER_AGENT)
       // Signed requests carry account tokens: never follow them somewhere else.
@@ -453,7 +491,6 @@ impl<'a> Courier<'a> {
       base: base.trim_end_matches('/').to_string(),
       ids,
       signer,
-      gzip,
       patience,
       desktop: None,
     })
@@ -462,21 +499,9 @@ impl<'a> Courier<'a> {
   /// Send the Windows client's headers instead of the signer's. The signer is Apple's Android
   /// library, so its User-Agent and storefront say "Android phone", and the server opens no
   /// upload session for one. A POST signature covers the body only, so it stays valid.
-  pub fn as_desktop(mut self) -> Result<Self> {
-    self.desktop = Some(self.ids.desktop.clone().ok_or_else(|| {
-      anyhow!("courier ids file needs user-agent=, storefront-client= and x-apple-tz= for uploads")
-    })?);
+  pub fn into_desktop(mut self) -> Result<Self> {
+    self.desktop = Some(self.ids.for_uploads()?.clone());
     Ok(self)
-  }
-
-  fn encode(&self, body: &Value) -> Result<Vec<u8>> {
-    let xml = body.to_xml();
-
-    if self.gzip {
-      codec::gzip(&xml)
-    } else {
-      Ok(xml)
-    }
   }
 
   /// Sign the exact wire bytes as `sign_as`, or without one only identify the account, and
@@ -489,21 +514,18 @@ impl<'a> Courier<'a> {
     wire: &[u8],
   ) -> Result<HeaderMap> {
     let signed = match sign_as {
-      Some(u) => self
-        .signer
-        .sign(method, u.as_str(), wire)
-        .context("signing the request")?,
-      None => self
-        .signer
-        .identify(method, url.as_str(), wire)
-        .context("getting account headers")?,
+      Some(u) => self.signer.sign(method, u.as_str(), wire)?,
+      None => self.signer.identify(method, url.as_str(), wire)?,
     };
 
     let mut map = HeaderMap::new();
 
     for (k, v) in &signed {
       if k.eq_ignore_ascii_case("x-dsid") && *v != self.ids.dsid.to_string() {
-        bail!("signer is logged into a different account than the courier ids file");
+        bail!(fault!(
+          Invalid,
+          "signer is logged into a different account than the courier ids file"
+        ));
       }
 
       let mut val = HeaderValue::from_str(v).with_context(|| format!("header {k}"))?;
@@ -542,7 +564,7 @@ impl<'a> Courier<'a> {
       );
     }
 
-    if method == "POST" && self.gzip {
+    if method == "POST" {
       map.insert("content-encoding", HeaderValue::from_static("gzip"));
     }
 
@@ -577,7 +599,11 @@ impl<'a> Courier<'a> {
       let detail = plist::parse(&bytes)
         .map(|v| format!(": {}", v.shape()))
         .unwrap_or_default();
-      bail!("{leg}: HTTP {status}, {} byte body{detail}", bytes.len());
+      bail!(fault!(
+        Rejected,
+        "{leg}: HTTP {status}, {} byte body{detail}",
+        bytes.len()
+      ));
     }
 
     plist::parse(&bytes).with_context(|| format!("{leg}: bad reply"))
@@ -610,14 +636,17 @@ impl<'a> Courier<'a> {
   }
 
   async fn send(&self, sign_as: Option<Url>, url: Url, leg: &str, body: &Value) -> Result<Value> {
-    let wire = self.encode(body)?;
+    let wire = codec::gzip(&body.to_xml())?;
     let headers = self.headers("POST", &url, sign_as.as_ref(), &wire)?;
     let req = self.http.post(url).headers(headers).body(wire);
     let reply = Self::fetch(leg, req).await?;
 
     match reply.get("status").and_then(Value::as_int).unwrap_or(0) {
       0 => Ok(reply),
-      other => bail!("{leg}: server status {other} (expected 0)"),
+      other => bail!(fault!(
+        Rejected,
+        "{leg}: server status {other} (expected 0)"
+      )),
     }
   }
 
@@ -652,12 +681,13 @@ impl<'a> Courier<'a> {
   pub async fn pause(&self, ms: u64, started: Instant) -> Result<()> {
     let wait = Duration::from_millis(ms);
     if started.elapsed() + wait > self.patience {
-      bail!(
+      bail!(fault!(
+        Rejected,
         "not finished within {} s and the server wants another {} s; \
                  give the courier more patience to wait longer",
         self.patience.as_secs(),
         wait.as_secs().max(1)
-      );
+      ));
     }
 
     if wait > Duration::from_secs(10) {
@@ -732,7 +762,10 @@ impl<'a> Courier<'a> {
 
     if !put.is_success() {
       reported.with_context(|| format!("image PUT: HTTP {put}, and reporting that failed"))?;
-      bail!("image PUT: HTTP {put}; the failure was reported to the server");
+      bail!(fault!(
+        Rejected,
+        "image PUT: HTTP {put}; the failure was reported to the server"
+      ));
     }
 
     log::info!("image uploaded ({} bytes)", img.bytes.len());
@@ -772,8 +805,8 @@ mod tests {
 
   const TRACK: u32 = 182857262;
 
-  fn ids() -> Ids {
-    Ids {
+  fn ids() -> Identity {
+    Identity {
       dsid: 10000000001,
       cuid: "c".repeat(32),
       troveid: "7".repeat(32),

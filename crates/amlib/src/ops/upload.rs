@@ -7,10 +7,13 @@
 //!   5. POST downloadRequests / uploadResponses   do the work the server asks for: hashes,
 //!      fingerprint, then PUTs of the audio, until all-work-completed
 
+use crate::error::fault;
 use crate::media::audio::{Converter, Song, Tags, decode};
 use crate::media::shazam;
-use crate::net::client::listed;
-use crate::net::courier::{Action, Courier, Ids, delay_ms, op_headers};
+use crate::net::client::{StoreClient, listed};
+use crate::net::courier::{Action, Courier, Identity, delay_ms, op_headers};
+use crate::plan::Stage;
+use crate::signer::blocking;
 use crate::wire::codec;
 use crate::wire::daap::{Node, find_bytes, find_str, find_u64};
 use crate::wire::plist::{Value, dict, s};
@@ -74,7 +77,7 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-  pub async fn from_bag(courier: &Courier<'_>, bag_url: &str) -> Result<Self> {
+  pub async fn from_bag(courier: &Courier, bag_url: &str) -> Result<Self> {
     let bag = courier
       .get(bag_url)
       .await
@@ -92,7 +95,8 @@ impl Endpoints {
         .copied()
         .filter(|n| n.contains("cloud") || n.contains("library"))
         .collect();
-      anyhow!(
+      fault!(
+        Rejected,
         "the account bag ({} keys) has no {k}. Either the bag came back signed out, \
                  or this account is not offered music upload.\nrelated keys it does have: {}",
         keys.len(),
@@ -142,7 +146,7 @@ pub struct Item {
 
 impl Item {
   /// The local id follows from the audio, so re-running an upload names the same track.
-  fn new((path, song): (PathBuf, Song), ids: &Ids) -> Self {
+  fn new((path, song): (PathBuf, Song), ids: &Identity) -> Self {
     let pid = stable_id(&[
       "track",
       &ids.cuid,
@@ -348,7 +352,7 @@ impl Plan {
   /// `listing` is the library as it is now.
   pub fn new(
     songs: Vec<(PathBuf, Song)>,
-    ids: &Ids,
+    ids: &Identity,
     listing: &[Node],
     playlists: &[Playlist],
     only_new: bool,
@@ -417,7 +421,10 @@ impl Plan {
         .map_or("only new songs were asked for".into(), |e| format!("{e:#}"));
       ensure!(
         resumed == 0,
-        "a song is half uploaded, and finishing it needs a description of the whole library ({why}); nothing was sent. Delete that song first, then upload it again"
+        fault!(
+          Invalid,
+          "a song is half uploaded, and finishing it needs a description of the whole library ({why}); nothing was sent. Delete that song first, then upload it again"
+        )
       );
       log::info!("describing only the new songs to the server, not the library: {why}");
     }
@@ -461,7 +468,7 @@ impl Plan {
   }
 
   /// The fields every UCGovernor/SGCourier upload request carries.
-  fn envelope(&self, ids: &Ids) -> Value {
+  fn envelope(&self, ids: &Identity) -> Value {
     dict([
       ("protocol-version", Value::Int(1)),
       ("min-compatible-version", Value::Int(1)),
@@ -485,7 +492,7 @@ impl Plan {
     ])
   }
 
-  fn with<const N: usize>(&self, ids: &Ids, more: [(&str, Value); N]) -> Value {
+  fn with<const N: usize>(&self, ids: &Identity, more: [(&str, Value); N]) -> Value {
     let mut v = self.envelope(ids);
     if let Value::Dict(d) = &mut v {
       d.extend(more.into_iter().map(|(k, x)| (k.to_string(), x)));
@@ -494,7 +501,7 @@ impl Plan {
     v
   }
 
-  pub fn request_body(&self, ids: &Ids, take_over: bool) -> Value {
+  pub fn request_body(&self, ids: &Identity, take_over: bool) -> Value {
     let mut v = self.with(ids, [("num-tracks", Value::Int(self.total))]);
     if let (true, Value::Dict(d)) = (take_over, &mut v) {
       d.insert("override-existing-session".into(), Value::Bool(true));
@@ -503,7 +510,7 @@ impl Plan {
     v
   }
 
-  pub fn library_body(&self, ids: &Ids) -> Value {
+  pub fn library_body(&self, ids: &Identity) -> Value {
     let mut v = self.with(
       ids,
       [
@@ -556,8 +563,11 @@ pub fn settle_sort_names<'a>(
       .collect();
     anyhow::ensure!(
       have.len() < 2,
-      "the songs by {name:?} in the library have different sort names for the album artist ({have:?}), and an upload would give all of them the same. \
+      fault!(
+        Invalid,
+        "the songs by {name:?} in the library have different sort names for the album artist ({have:?}), and an upload would give all of them the same. \
             Set sortAlbumArtist first, or spread the file's sort name. Nothing was sent"
+      )
     );
 
     let Some(has) = have.into_iter().next().filter(|has| *has != own) else {
@@ -737,7 +747,7 @@ fn album_id(artist: &str, album_artist: &str, album: &str) -> Value {
 
 /// The local id of something the cloud library has. 63 bits, because playlists name their songs
 /// by it as a signed integer.
-fn local_id(kind: &str, ids: &Ids, cloud_id: i64) -> i64 {
+fn local_id(kind: &str, ids: &Identity, cloud_id: i64) -> i64 {
   (stable_id(&[kind, &ids.cuid, &cloud_id.to_string()]) >> 1) as i64
 }
 
@@ -987,7 +997,7 @@ impl Playlist {
   }
 
   /// `described` holds the cloud ids of the tracks in the same request.
-  fn entry(&self, ids: &Ids, described: &[i64]) -> Result<Value> {
+  fn entry(&self, ids: &Identity, described: &[i64]) -> Result<Value> {
     if let Some(why) = &self.unknown {
       bail!("{why}");
     }
@@ -1079,7 +1089,7 @@ impl Playlist {
 
 /// How the Windows client describes a track the cloud library already has, from its listing.
 /// `None` for what that client leaves out too: videos, and entries without a known codec.
-fn known_entry(it: &[Node], ids: &Ids) -> Option<Value> {
+fn known_entry(it: &[Node], ids: &Identity) -> Option<Value> {
   let n = |code: &str| find_u64(it, code) as i64;
   let t = |code: &str| find_str(it, code).unwrap_or_default();
   let cloud_id = n("miid");
@@ -1199,7 +1209,9 @@ struct Session {
 }
 
 pub struct Uploader<'a> {
-  pub courier: &'a Courier<'a>,
+  /// Hears how far it has come.
+  cli: &'a StoreClient,
+  pub courier: &'a Courier,
   pub plan: Plan,
   match_state: i64,
   started: Instant,
@@ -1208,14 +1220,23 @@ pub struct Uploader<'a> {
 }
 
 impl<'a> Uploader<'a> {
-  pub fn new(courier: &'a Courier<'a>, plan: Plan) -> Self {
+  pub fn new(cli: &'a StoreClient, courier: &'a Courier, plan: Plan) -> Self {
     Self {
+      cli,
       courier,
       plan,
       match_state: WAITING,
       started: Instant::now(),
       no_match: false,
     }
+  }
+
+  fn report(&self) {
+    let items = &self.plan.items;
+    let done = items.iter().filter(|i| i.progress != Progress::Waiting);
+    self
+      .cli
+      .progress(Stage::Uploading, done.count(), items.len());
   }
 
   /// Which song a line of output is about, when there are several.
@@ -1269,6 +1290,7 @@ impl<'a> Uploader<'a> {
 
     let session = self.session(at, update).await?;
     log::info!("matching session opened");
+    self.report();
     self.work(&session).await
   }
 
@@ -1278,10 +1300,11 @@ impl<'a> Uploader<'a> {
     loop {
       let r = self.courier.post_as(REQUEST, &at.request, &body).await?;
       if is_true(&r, "session-in-progress") {
-        bail!(
+        bail!(fault!(
+          Rejected,
           "another client of this library is in the middle of an update. Wait for it, \
                      or take over to replace that session (an earlier run that broke off also counts)"
-        );
+        ));
       }
 
       if let (Some(id), Some(url)) = (r.get("update-id"), text(&r, "url")) {
@@ -1290,7 +1313,11 @@ impl<'a> Uploader<'a> {
 
       match delay_ms(&r) {
         Some(ms) if ms <= GIVE_UP_MS => self.pause(ms, "opening an update session").await?,
-        Some(ms) => bail!("server is busy: it says to come back in {} s", ms / 1000),
+        Some(ms) => bail!(fault!(
+          Rejected,
+          "server is busy: it says to come back in {} s",
+          ms / 1000
+        )),
         None => bail!("server gave neither an update session nor a time to retry"),
       }
     }
@@ -1308,7 +1335,10 @@ impl<'a> Uploader<'a> {
       let r = self.courier.post_as(CHECK, &at.check, &body).await?;
 
       if is_true(&r, "opt-in-done") {
-        bail!("server closed the update without asking for the file");
+        bail!(fault!(
+          Rejected,
+          "server closed the update without asking for the file"
+        ));
       }
 
       if let Some(id) = r.get("update-id") {
@@ -1356,7 +1386,10 @@ impl<'a> Uploader<'a> {
     }
 
     let (Some(poll_url), Some(respond_url)) = (poll_url, respond_url) else {
-      bail!("server registered the song but opened no upload session, so no audio was sent");
+      bail!(fault!(
+        Rejected,
+        "server registered the song but opened no upload session, so no audio was sent"
+      ));
     };
 
     Ok(Session {
@@ -1416,13 +1449,16 @@ impl<'a> Uploader<'a> {
       // A reply to uploadResponses can carry the next tickets directly.
       loop {
         if int(&reply, "request-reset").is_some_and(|n| n != 0) {
-          bail!("server reset the session; run the upload again");
+          bail!(fault!(
+            Rejected,
+            "server reset the session; run the upload again"
+          ));
         }
 
         if let Some(e) = int(&reply, "error").filter(|e| *e != 0 && *e != 200)
           && is_true(&reply, "all-work-completed")
         {
-          bail!("server finished with error {e}");
+          bail!(fault!(Rejected, "server finished with error {e}"));
         }
 
         finished |= is_true(&reply, "all-work-completed");
@@ -1574,6 +1610,7 @@ impl<'a> Uploader<'a> {
         let item = &mut self.plan.items[i];
         item.prepared = None;
         item.progress = refused.map_or(Progress::Complete, Progress::Refused);
+        self.report();
         continue;
       }
 
@@ -1602,7 +1639,7 @@ impl<'a> Uploader<'a> {
 
             let mut r = match (kind, name.as_str()) {
               ("audio", "hash-track") => hash(&self.plan.items[i].song, want)?,
-              ("audio", "prepare-track") => self.plan.items[i].prepare(want)?,
+              ("audio", "prepare-track") => blocking(|| self.plan.items[i].prepare(want))?,
               ("audio", _) => self.send(i, want).await?,
               ("lyrics", step) if !self.plan.items[i].song.tags.lyrics.is_empty() => {
                 self.lyrics(i, step, want).await?
@@ -1768,7 +1805,7 @@ impl<'a> Uploader<'a> {
       && self.plan.items[i].prepared.is_none()
       && text(want, "upload-type") == Some("transcode")
     {
-      self.plan.items[i].prepare(want)?;
+      blocking(|| self.plan.items[i].prepare(want))?;
     }
 
     let item = &self.plan.items[i];
@@ -1962,8 +1999,8 @@ mod tests {
     ))
   }
 
-  fn ids() -> Ids {
-    Ids::parse("dsid=1\ncuid=a\ntroveid=b\nitunes-platform=Windows\nitunes-version=1").unwrap()
+  fn ids() -> Identity {
+    Identity::parse("dsid=1\ncuid=a\ntroveid=b\nitunes-platform=Windows\nitunes-version=1").unwrap()
   }
 
   #[test]

@@ -1,18 +1,9 @@
-//! A `RequestSigner` that asks a signer process to sign each request. The signer is a separate
-//! program that runs Apple's own libraries and holds the account; it is not part of this crate.
-//!
-//! Wire protocol (newline-framed):
-//!   first:    `KEY\t<shared secret>\n`, answered by `OK` or `ERR <message>`. The secret keeps
-//!             strangers out; it does not encrypt, so across machines use an SSH tunnel.
-//!   request:  `SIGN\t<METHOD>\t<URL>\t<hex(body)>\n`, or `AUTH\t…` for the same headers on a URL
-//!             Apple's client does not sign (the reply then may lack X-Apple-ActionSignature)
-//!   reply:    first line `OK` or `ERR <message>`; then `Name: value` header lines; terminated by
-//!             a blank line.
-//!
-//! The endpoint is `host:port` (optionally `tcp:host:port`) or, on Unix, a socket path.
+//! A [`Signer`] that asks a signer process to sign each request.
 
-use crate::auth::{RequestSigner, SignedHeaders};
-use anyhow::{Context, anyhow};
+use crate::error::{self, fault};
+use crate::signer::{Headers, Signer};
+use anyhow::Context;
+use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
@@ -24,28 +15,55 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Generous: the first signature after a restart makes the sidecar set up its session online.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[derive(Debug)]
 enum Endpoint {
   #[cfg(unix)]
   Unix(String),
   Tcp(String),
 }
 
-/// Talks to the signer over TCP or a unix socket.
+/// Asks a signer process to sign each request, over TCP or a Unix socket.
+///
+/// The signer is a separate program that runs Apple's own libraries and holds the account. It is not
+/// part of this crate. It has to speak this protocol, in lines:
+///
+/// ```text
+/// first     KEY\t<shared secret>                      answered by `OK` or `ERR <message>`
+/// request   SIGN\t<METHOD>\t<URL>\t<hex of the body>   or AUTH\t…, for a URL that Apple's client
+///                                                     does not sign
+/// reply     OK or ERR <message>, then lines of `Name: value`, then an empty line
+/// ```
+///
+/// The secret keeps strangers out, but nothing is encrypted: between two machines, use an SSH tunnel.
 pub struct SidecarSigner {
   endpoint: Endpoint,
   key: String,
 }
 
+impl std::fmt::Debug for SidecarSigner {
+  /// Without the key.
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SidecarSigner")
+      .field("endpoint", &self.endpoint)
+      .finish_non_exhaustive()
+  }
+}
+
 impl SidecarSigner {
-  /// `target` is a unix socket path, or `host:port` / `tcp:host:port` for TCP; `key_file` holds the
-  /// secret the signer expects.
-  pub fn new(target: String, key_file: &Path) -> anyhow::Result<Self> {
+  /// `target` is `host:port`, with `tcp:` in front if you like, or the path of a Unix socket; `key_file` holds the
+  /// secret the signer expects. Nothing is contacted yet.
+  pub fn new(target: impl Into<String>, key_file: impl AsRef<Path>) -> error::Result<Self> {
+    Ok(Self::open(target.into(), key_file.as_ref())?)
+  }
+
+  fn open(target: String, key_file: &Path) -> anyhow::Result<Self> {
     let key = std::fs::read_to_string(key_file)
       .with_context(|| format!("reading the signer's key from {}", key_file.display()))?;
     let key = key.trim().to_string();
 
     if key.is_empty() || key.contains(['\n', '\r']) {
-      return Err(anyhow!(
+      return Err(fault!(
+        Invalid,
         "{} must hold the signer's key on one line",
         key_file.display()
       ));
@@ -70,7 +88,8 @@ impl SidecarSigner {
 
   #[cfg(not(unix))]
   fn socket(path: String) -> anyhow::Result<Endpoint> {
-    Err(anyhow!(
+    Err(fault!(
+      Invalid,
       "{path:?} is not host:port, and there are no unix sockets on this system"
     ))
   }
@@ -102,13 +121,16 @@ impl SidecarSigner {
 
     match status.trim_end() {
       "OK" => Ok(()),
-      "" => Err(anyhow!(
+      "" => Err(fault!(
+        Signer,
         "signer sidecar closed the connection without answering"
       )),
-      "ERR bad request (expected SIGN or AUTH)" => Err(anyhow!(
+      "ERR bad request (expected SIGN or AUTH)" => Err(fault!(
+        Signer,
         "the running signer predates client keys; restart it"
       )),
-      s => Err(anyhow!(
+      s => Err(fault!(
+        Signer,
         "signer sidecar refused: {}",
         s.strip_prefix("ERR ").unwrap_or(s)
       )),
@@ -124,7 +146,7 @@ impl SidecarSigner {
     method: &str,
     url: &str,
     body: &[u8],
-  ) -> anyhow::Result<SignedHeaders>
+  ) -> anyhow::Result<Headers>
   where
     for<'a> &'a S: Read + Write,
   {
@@ -138,7 +160,7 @@ impl SidecarSigner {
 
     Self::accepted(&mut r)?;
 
-    let mut headers = SignedHeaders::new();
+    let mut headers = Headers::new();
 
     loop {
       let mut line = String::new();
@@ -149,7 +171,7 @@ impl SidecarSigner {
         == 0
       {
         // A blank line ends the reply; without it the header set may be incomplete.
-        return Err(anyhow!("signer sidecar's reply was cut off"));
+        return Err(fault!(Signer, "signer sidecar's reply was cut off"));
       }
 
       let line = line.trim_end_matches(['\r', '\n']);
@@ -164,13 +186,13 @@ impl SidecarSigner {
     }
 
     if headers.is_empty() {
-      return Err(anyhow!("signer sidecar returned no headers"));
+      return Err(fault!(Signer, "signer sidecar returned no headers"));
     }
 
     Ok(headers)
   }
 
-  fn ask(&self, verb: &str, method: &str, url: &str, body: &[u8]) -> anyhow::Result<SignedHeaders> {
+  fn ask(&self, verb: &str, method: &str, url: &str, body: &[u8]) -> anyhow::Result<Headers> {
     match &self.endpoint {
       #[cfg(unix)]
       Endpoint::Unix(path) => {
@@ -195,17 +217,31 @@ impl SidecarSigner {
   }
 }
 
-impl RequestSigner for SidecarSigner {
-  fn name(&self) -> &'static str {
-    "sidecar"
+impl Signer for SidecarSigner {
+  fn sign(
+    &self,
+    method: &str,
+    url: &str,
+    body: &[u8],
+  ) -> Result<Headers, Box<dyn Error + Send + Sync>> {
+    Ok(
+      self
+        .ask("SIGN", method, url, body)
+        .map_err(error::Error::from)?,
+    )
   }
 
-  fn sign(&self, method: &str, url: &str, body: &[u8]) -> anyhow::Result<SignedHeaders> {
-    self.ask("SIGN", method, url, body)
-  }
-
-  fn identify(&self, method: &str, url: &str, body: &[u8]) -> anyhow::Result<SignedHeaders> {
-    self.ask("AUTH", method, url, body)
+  fn identify(
+    &self,
+    method: &str,
+    url: &str,
+    body: &[u8],
+  ) -> Result<Headers, Box<dyn Error + Send + Sync>> {
+    Ok(
+      self
+        .ask("AUTH", method, url, body)
+        .map_err(error::Error::from)?,
+    )
   }
 }
 
@@ -234,7 +270,7 @@ mod tests {
     std::fs::write(&key_file, "secret\n").unwrap();
 
     let headers =
-      SidecarSigner::new(addr, &key_file).and_then(|c| c.sign("GET", "https://x", &[1, 255]));
+      SidecarSigner::new(addr, &key_file).map(|c| c.sign("GET", "https://x", &[1, 255]).unwrap());
     std::fs::remove_file(&key_file).unwrap();
 
     assert_eq!(headers.unwrap()["Date"], "today");

@@ -2,20 +2,25 @@
 //! (covers, the real album artist, sort names, stars and plays), with proof that the rest of the
 //! library is as it was.
 
+use crate::client::MatchCheck;
+use crate::edit::{Field, Value};
+use crate::error::fault;
+use crate::library::SongId;
 use crate::media::files::{Cover, Found};
 use crate::net::catalog::Catalog;
 use crate::net::client::{StoreClient, Track, listed};
 use crate::net::courier::Courier;
 use crate::ops::artwork;
-use crate::ops::edits::{self, Library, Sending};
+use crate::ops::edits::{self, Listing, Sending};
 use crate::ops::history::{self, Change, Entry, Run};
 use crate::ops::link;
 use crate::ops::upload::{self, Endpoints, Item, Playlist, Progress, count};
-use crate::wire::body::Field;
+use crate::signer::blocking;
+use crate::wire::body::{self, Spec};
 use crate::wire::daap::{self, Node};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The album artist of an upload that has no cover yet. Apple finds no album by it, so it cannot
 /// link the song.
@@ -27,45 +32,22 @@ pub fn patience(songs: usize) -> Duration {
 }
 
 /// What no file says, so it is set only when asked for.
-#[derive(Clone, Debug, Default)]
-pub struct Listened {
-  pub stars: Option<u8>,
-  pub album_stars: Option<u8>,
-  pub plays: Option<u32>,
-  pub skips: Option<u32>,
-  /// A day, as the `lastPlayed` field takes it.
-  pub last_played: Option<String>,
-}
+type Listened = Vec<(&'static Spec, Vec<u8>)>;
 
-impl Listened {
-  fn encode(&self) -> Result<Vec<(&'static Field, Vec<u8>)>> {
-    let number = |n: Option<u32>| n.map(|n| n.to_string());
-    let given = [
-      ("stars", number(self.stars.map(u32::from))),
-      ("albumStars", number(self.album_stars.map(u32::from))),
-      ("plays", number(self.plays)),
-      ("skips", number(self.skips)),
-      ("lastPlayed", self.last_played.clone()),
-    ];
-
-    given
-      .into_iter()
-      .filter_map(|(name, v)| Some((name, v?)))
-      .map(|(name, v)| {
-        let f = Field::named(name)?;
-        Ok((f, f.encode(&v)?))
-      })
-      .collect()
-  }
+pub fn encode(listened: &[(Field, Value)]) -> Result<Listened> {
+  listened
+    .iter()
+    .map(|(field, value)| Ok((field.spec(), value.encode(*field)?)))
+    .collect()
 }
 
 /// Give every song this "date added". It can only be set during the upload.
-pub fn set_date_added(found: &mut Found, day: &str) -> Result<()> {
-  // The same kind of day.
-  Field::named("lastPlayed")?.encode(day)?;
+pub fn set_date_added(found: &mut Found, at: SystemTime) -> Result<()> {
+  body::seconds(at)?;
+  let day = body::moment_of(at);
 
   for (_, song) in &mut found.songs {
-    song.tags.added = day.into();
+    song.tags.added = day.clone();
   }
 
   Ok(())
@@ -89,28 +71,14 @@ pub struct Options {
   pub listened: Listened,
 }
 
-impl Default for Options {
-  fn default() -> Self {
-    Self {
-      bag_url: upload::DEFAULT_BAG.into(),
-      allow_link: false,
-      spread_sort_name: false,
-      only_new: false,
-      take_over: false,
-      no_match: false,
-      listened: Listened::default(),
-    }
-  }
-}
-
 /// What an upload needs.
 pub struct Importer<'a> {
   pub cli: &'a StoreClient,
   pub sending: &'a Sending,
-  /// Speaks as the desktop client (`Courier::as_desktop`), with `patience` for all the songs.
-  pub desktop: &'a Courier<'a>,
+  /// Speaks as the desktop client (`Courier::into_desktop`), with `patience` for all the songs.
+  pub desktop: &'a Courier,
   /// For covers, which go up the way `artwork` sends them.
-  pub covers: &'a Courier<'a>,
+  pub covers: &'a Courier,
   /// To check what matched songs were matched to.
   pub catalog: &'a Catalog,
 }
@@ -158,18 +126,6 @@ fn name(item: &Item) -> String {
   format!("{} — {}", item.song.tags.title, item.song.tags.artist)
 }
 
-/// What a matched song was matched to, and why that may be wrong.
-#[derive(Debug)]
-pub struct MatchCheck {
-  pub song: u32,
-  pub title: String,
-  pub catalog_song: u64,
-  /// The catalog song in words.
-  pub what: String,
-  /// Empty if nothing looks wrong.
-  pub doubts: Vec<String>,
-}
-
 /// Ask the public catalog about a matched song; None for any other. A refusal to play is no sign of
 /// a wrong match: a Mac that is not authorized for the account plays none.
 pub async fn check_match(catalog: &Catalog, t: &Track) -> Option<MatchCheck> {
@@ -186,10 +142,10 @@ pub async fn check_match(catalog: &Catalog, t: &Track) -> Option<MatchCheck> {
   };
 
   Some(MatchCheck {
-    song: t.miid,
+    song: SongId(t.miid),
     title: t.title.clone(),
     catalog_song: m.song,
-    what,
+    description: what,
     doubts,
   })
 }
@@ -202,20 +158,16 @@ struct After {
 
 impl Importer<'_> {
   /// Upload `found`, with `covers` (see `Found::covers`). Running the same files again finishes an
-  /// upload that broke off. Returns the run's name.
-  pub async fn run(&self, mut found: Found, covers: &[Cover], o: &Options) -> Result<String> {
-    ensure!(
-      !self.cli.is_dry_run(),
-      "this client is a dry run, so nothing can be sent"
-    );
-
+  /// upload that broke off.
+  pub async fn run(&self, mut found: Found, covers: &[Cover], o: &Options) -> Result<()> {
     let total = found.songs.len();
-    ensure!(total > 0, "no songs to upload");
-    let listened = o.listened.encode()?;
+    ensure!(total > 0, fault!(Invalid, "no songs to upload"));
+    let listened = &o.listened;
 
     let without = bare(&found, covers);
     if let (Some(first), false) = (without.first(), o.allow_link) {
-      return Err(anyhow!(
+      return Err(fault!(
+        Refused,
         "{} of {} have no cover, first {first:?}. Apple may then link them to an album of its catalog, which cannot be taken away again. Give a cover, or allow linking. Nothing was sent",
         without.len(),
         count(total)
@@ -266,7 +218,7 @@ impl Importer<'_> {
     let said = upload::settle_sort_names(ours, &listed(&listing), &claimed, o.spread_sort_name)?;
 
     said.iter().for_each(|x| log::info!("{x}"));
-    plan.prepare()?;
+    blocking(|| plan.prepare())?;
 
     let resumed: Vec<i64> = plan
       .items
@@ -293,7 +245,7 @@ impl Importer<'_> {
       )?;
     }
 
-    let mut uploader = upload::Uploader::new(self.desktop, plan);
+    let mut uploader = upload::Uploader::new(self.cli, self.desktop, plan);
     uploader.no_match = o.no_match;
     let done = uploader.run(&at, o.take_over).await;
     let items = &uploader.plan.items;
@@ -370,15 +322,13 @@ impl Importer<'_> {
           found.song,
           found.title,
           found.catalog_song,
-          found.what
+          found.description
         );
 
         if !found.doubts.is_empty() {
-          log::warn!(
-            "DOUBTFUL MATCH: {}: {}. Listen to it. If it is wrong, delete this one entry in Apple Music, then upload its file again without matching.",
+          self.cli.warn(format!("DOUBTFUL MATCH: {}: {}. Listen to it. If it is wrong, delete this one entry in Apple Music, then upload its file again without matching.",
             found.title,
-            found.doubts.join("; ")
-          );
+            found.doubts.join("; ")));
         }
       }
 
@@ -387,7 +337,9 @@ impl Importer<'_> {
         .find(|it| Some(daap::find_u64(it, "miid") as i64) == i.cloud_id);
 
       for what in entry.map(|it| i.lost(it)).unwrap_or_default() {
-        log::warn!("not taken over: {} ({what})", i.song.tags.title);
+        self
+          .cli
+          .warn(format!("not taken over: {} ({what})", i.song.tags.title));
       }
     }
 
@@ -397,11 +349,15 @@ impl Importer<'_> {
       None => !before.iter().any(|b| b.miid == t.miid),
     };
     for t in after.tracks.iter().filter(|t| !t.has_audio && ours(t)) {
-      log::warn!("listed without audio: {} {}", t.miid, t.title);
+      self
+        .cli
+        .warn(format!("listed without audio: {} {}", t.miid, t.title));
     }
 
     if done.is_err() && after.tracks.iter().any(ours) {
-      log::warn!("upload the same files again to finish; no covers were set");
+      self
+        .cli
+        .warn("upload the same files again to finish; no covers were set".into());
     }
 
     done?;
@@ -446,7 +402,7 @@ impl Importer<'_> {
         continue;
       }
 
-      let fresh = Library::read(self.cli).await?;
+      let fresh = Listing::read(self.cli).await?;
       let rows = edits::by_id(&fresh.items);
       let mut todo = Vec::new();
 
@@ -473,7 +429,7 @@ impl Importer<'_> {
         }
 
         for (name, v) in fields {
-          let f = Field::named(name)?;
+          let f = Spec::named(name)?;
           if !history::same(&history::now(row, f.code), &v) {
             let change = Change::of(row, f.code, Some(v));
             let changes = edits::with_status(row, f, vec![change]);
@@ -540,19 +496,26 @@ impl Importer<'_> {
 
     ensure!(
       refused.is_empty(),
-      "{} of {} refused:\n  {}",
-      refused.len(),
-      count(total),
-      refused.join("\n  ")
+      fault!(
+        Rejected,
+        "{} of {} refused:\n  {}",
+        refused.len(),
+        count(total),
+        refused.join("\n  ")
+      )
     );
     ensure!(
       missing.is_empty(),
-      "the server finished, but the library shows no new track for:\n  {}",
-      missing.join("\n  ")
+      fault!(
+        Unverified,
+        "the server finished, but the library shows no new track for:\n  {}",
+        missing.join("\n  ")
+      )
     );
 
     if let Some(t) = half.first() {
-      return Err(anyhow!(
+      return Err(fault!(
+        Unverified,
         "the server says it is done, but {} of {} still have no audio, first {:?}",
         half.len(),
         count(total),
@@ -562,11 +525,14 @@ impl Importer<'_> {
 
     ensure!(
       unsure.is_empty(),
-      "the server finished without confirming:\n  {}",
-      unsure.join("\n  ")
+      fault!(
+        Unverified,
+        "the server finished without confirming:\n  {}",
+        unsure.join("\n  ")
+      )
     );
 
-    Ok(run.id.clone())
+    Ok(())
   }
 
   /// Read the library until `settled`, and stop if a song or playlist that was there is not as it
@@ -602,13 +568,18 @@ impl Importer<'_> {
         .filter(|t| !after.tracks.iter().any(|a| a.is_still(t)))
         .collect();
       for t in &hurt {
-        log::warn!("CHANGED OR MISSING: {} {}", t.miid, t.title);
+        self
+          .cli
+          .warn(format!("CHANGED OR MISSING: {} {}", t.miid, t.title));
       }
 
       ensure!(
         hurt.is_empty(),
-        "{} existing track(s) changed; stop and look ({result})",
-        hurt.len()
+        fault!(
+          Unverified,
+          "{} existing track(s) changed; stop and look ({result})",
+          hurt.len()
+        )
       );
 
       let lists = Playlist::list(&self.cli.playlists().await?)?;
@@ -623,9 +594,12 @@ impl Importer<'_> {
         .count();
       ensure!(
         hurt.is_empty(),
-        "{} existing playlist(s) changed ({}); stop and look ({result})",
-        hurt.len(),
-        hurt.join(", ")
+        fault!(
+          Unverified,
+          "{} existing playlist(s) changed ({}); stop and look ({result})",
+          hurt.len(),
+          hurt.join(", ")
+        )
       );
 
       if settled(&after.tracks) {
@@ -672,7 +646,10 @@ impl Importer<'_> {
       .count();
     ensure!(
       hurt == 0,
-      "the songs are uploaded, but {hurt} older song(s) have another sort name for the album artist now; setting it again puts it back"
+      fault!(
+        Unverified,
+        "the songs are uploaded, but {hurt} older song(s) have another sort name for the album artist now; setting it again puts it back"
+      )
     );
 
     Ok(())

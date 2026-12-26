@@ -15,6 +15,8 @@
 //! ```
 
 use super::daap::{container, tlv, u8_, u32_};
+use crate::error::fault;
+use std::time::{Duration, SystemTime};
 
 /// How the library stores a field.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -30,7 +32,8 @@ pub enum Form {
   Day,
 }
 
-pub struct Field {
+#[derive(Debug)]
+pub struct Spec {
   pub name: &'static str,
   pub code: &'static str,
   pub form: Form,
@@ -49,8 +52,8 @@ const fn field(
   code: &'static str,
   form: Form,
   partner: Option<&'static str>,
-) -> Field {
-  Field {
+) -> Spec {
+  Spec {
     name,
     code,
     form,
@@ -60,7 +63,7 @@ const fn field(
 
 /// Every field the tool can edit. Codes from the on-binary DMAP content-code registry; the sort
 /// pairing (minm+assn, asar+assa, asal+assu) was observed in the capture.
-pub const FIELDS: [Field; 44] = [
+pub const FIELDS: [Spec; 44] = [
   field("title", "minm", Form::Text, Some("assn")),
   field("artist", "asar", Form::Text, Some("assa")),
   field("album", "asal", Form::Text, Some("assu")),
@@ -188,28 +191,54 @@ impl Form {
 
 const RATINGS: [&str; 3] = ["none", "explicit", "clean"];
 
-/// `4.5` as the library keeps it: 20 for each star.
-pub fn stars(typed: &str) -> Result<u8, String> {
-  let n = typed
-    .parse::<f32>()
-    .ok()
-    .map(|n| n * 20.0)
-    .filter(|n| (0.0..=100.0).contains(n) && n % 10.0 == 0.0);
-
-  n.map(|n| n as u8)
-    .ok_or_else(|| "stars go from 0 to 5, in halves".into())
-}
-
 /// The number the library keeps for a rating (`ascr`, 8 bits).
 pub fn rating_code(name: &str) -> Option<u8> {
   RATINGS.iter().position(|n| *n == name).map(|n| n as u8)
 }
 
-impl Field {
-  pub fn named(name: &str) -> anyhow::Result<&'static Field> {
+/// A moment as the library keeps it.
+pub fn seconds(t: SystemTime) -> anyhow::Result<u32> {
+  t.duration_since(SystemTime::UNIX_EPOCH)
+    .ok()
+    .and_then(|d| u32::try_from(d.as_secs()).ok())
+    .filter(|n| *n > 0)
+    .ok_or_else(|| fault!(Invalid, "a time has to be after 1970 and before 2106"))
+}
+
+pub fn time(seconds: u32) -> SystemTime {
+  SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.into())
+}
+
+/// Like 2013-11-21, if it is noon UTC, or else like 2013-11-21T08:30:05Z.
+pub fn moment_of(t: SystemTime) -> String {
+  spell(
+    t.duration_since(SystemTime::UNIX_EPOCH)
+      .map_or(0, |d| d.as_secs()),
+  )
+}
+
+fn spell(n: u64) -> String {
+  match n % 86400 {
+    43200 => date(n as i64 / 86400),
+    t => format!(
+      "{}T{:02}:{:02}:{:02}Z",
+      date(n as i64 / 86400),
+      t / 3600,
+      t / 60 % 60,
+      t % 60
+    ),
+  }
+}
+
+impl Spec {
+  pub fn named(name: &str) -> anyhow::Result<&'static Spec> {
     FIELDS.iter().find(|f| f.name == name).ok_or_else(|| {
       let all: Vec<&str> = FIELDS.iter().map(|f| f.name).collect();
-      anyhow::anyhow!("unsupported field {name:?}; there are {}", all.join(", "))
+      fault!(
+        Invalid,
+        "unsupported field {name:?}; there are {}",
+        all.join(", ")
+      )
     })
   }
 
@@ -223,7 +252,8 @@ impl Field {
           .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
           .and_then(|v| v.parse::<u16>().ok());
         let n = n.ok_or_else(|| {
-          anyhow::anyhow!(
+          fault!(
+            Invalid,
             "{} is a whole number from 0 to 65535, or empty to clear it, not {value:?}",
             self.name
           )
@@ -234,7 +264,8 @@ impl Field {
       Form::Day if value.is_empty() => vec![0; 4],
       Form::Day => {
         let n = moment(value).ok_or_else(|| {
-          anyhow::anyhow!(
+          fault!(
+            Invalid,
             "{} is a day like 2013-11-21, or empty to clear it, not {value:?}",
             self.name
           )
@@ -253,7 +284,8 @@ impl Field {
         };
         let n = n.filter(|n| width == 8 || *n < 1 << (8 * width));
         let n = n.ok_or_else(|| {
-          anyhow::anyhow!(
+          fault!(
+            Invalid,
             "{} is a whole number of up to {width} byte(s), or empty to clear it, not {value:?}",
             self.name
           )
@@ -261,10 +293,12 @@ impl Field {
 
         n.to_be_bytes()[8 - width..].to_vec()
       }
-      Form::Rating => vec![
-        rating_code(value)
-          .ok_or_else(|| anyhow::anyhow!("a rating is explicit, clean or none, not {value:?}"))?,
-      ],
+      Form::Rating => vec![rating_code(value).ok_or_else(|| {
+        fault!(
+          Invalid,
+          "a rating is explicit, clean or none, not {value:?}"
+        )
+      })?],
     })
   }
 }
@@ -289,16 +323,7 @@ pub fn show(code: &str, bytes: &[u8]) -> String {
       format!("{n} ({} stars)", n as f32 / 20.0)
     }
     Some(Form::Number | Form::Int(_)) => n.to_string(),
-    Some(Form::Day) => match n % 86400 {
-      43200 => date(n as i64 / 86400),
-      t => format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        date(n as i64 / 86400),
-        t / 3600,
-        t / 60 % 60,
-        t % 60
-      ),
-    },
+    Some(Form::Day) => spell(n),
     Some(Form::Rating) => RATINGS
       .get(n as usize)
       .map_or(n.to_string(), |r| r.to_string()),
@@ -350,31 +375,7 @@ impl ChangeTracks {
   }
 }
 
-/// ChangeAlbums (edit type 7 in AMPLibraryAgent): kind 7, albums by `ajAi`. Apple's client only sends love in it.
-pub fn change_album(
-  revision: u32,
-  utc_time: u32,
-  album: &str,
-  code: &str,
-  value: &[u8],
-) -> Vec<u8> {
-  let item = container(
-    "mlit",
-    &[tlv("ajAi", album.as_bytes()), tlv(code, value)].concat(),
-  );
-  let head = [
-    u32_("mstc", utc_time),
-    u32_("mlid", 0),
-    u32_("musr", revision),
-    u8_("mikd", 7),
-    container("mlcl", &item),
-  ];
-
-  container("mebs", &head.concat())
-}
-
-/// Any edit AMPLibraryAgent can build with one entry: `mebs` with `mikd` first and entries in `mlcl`,
-/// the removal of a cover, or a pin command (`ajna` add, `ajnd` remove, `ajnm` move, `ajpn` change) in `mbcl` inside `ajne` [binary, sub_100217750].
+/// An edit with one entry: `mebs` with `mikd` first and the entry in `mlcl`, or a pin command (`ajna` add, `ajnd` remove, `ajnm` move, `ajpn` change) in `mbcl` inside `ajne` [binary, sub_100217750].
 pub fn any_edit(
   revision: u32,
   utc_time: u32,
@@ -396,13 +397,6 @@ pub fn any_edit(
   }
 
   let entry = container("mlit", &[key, fields].concat());
-  if list == "cover-off" {
-    return container(
-      "ajRA",
-      &[head, u8_("ajat", 1), container("mlcl", &entry)].concat(),
-    );
-  }
-
   container(
     "mebs",
     &[head, u8_("mikd", kind), container(list, &entry)].concat(),
@@ -467,7 +461,7 @@ mod tests {
 
   #[test]
   fn values_as_the_library_stores_them() {
-    let enc = |field: &str, v: &str| Field::named(field).unwrap().encode(v);
+    let enc = |field: &str, v: &str| Spec::named(field).unwrap().encode(v);
     assert_eq!(enc("rating", "explicit").unwrap(), [1]);
     assert_eq!(enc("rating", "none").unwrap(), [0]);
     assert!(enc("rating", "Explicit!").is_err());
@@ -478,7 +472,7 @@ mod tests {
       assert!(enc("trackCount", bad).is_err(), "{bad}");
     }
 
-    assert!(Field::named("track").is_err());
+    assert!(Spec::named("track").is_err());
     assert_eq!(
       enc("lastPlayed", "2013-11-21").unwrap(),
       1385035200u32.to_be_bytes()
@@ -534,7 +528,7 @@ mod tests {
       item_id: 1,
       values: vec![(
         "astn".into(),
-        Field::named("trackNumber").unwrap().encode("3").unwrap(),
+        Spec::named("trackNumber").unwrap().encode("3").unwrap(),
       )],
     };
 
