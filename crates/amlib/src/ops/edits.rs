@@ -7,6 +7,7 @@
 use crate::net::client::{StoreClient, Track, listed};
 use crate::ops::delete;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
+use crate::ops::link;
 use crate::ops::upload::album_artist;
 use crate::wire::body::{self, ChangeTracks, Field, Form, TrackEdit};
 use crate::wire::daap::{self, Node};
@@ -562,6 +563,22 @@ pub async fn apply(
     Some(run) => run,
     None => own.insert(Run::begin(&how.history, cli, &lib.items).await?),
   };
+  // Where linking is allowed, say afterwards whether the new names caused it.
+  let named: Vec<u32> = entries
+    .iter()
+    .filter(|e| {
+      e.changes
+        .iter()
+        .any(|c| ["asal", "asaa", "asar"].contains(&c.code.as_str()))
+    })
+    .map(|e| e.song)
+    .collect();
+  let watch = how.allow_link && !run.linking && !named.is_empty();
+  let before = if watch {
+    link::links(cli, &lib.items).await
+  } else {
+    None
+  };
   let first = run.entries.len();
   let several = grouped(&entries).len() > how.batch;
   // With one request, "planned" right before it says as much.
@@ -575,6 +592,9 @@ pub async fn apply(
   let songs_left = send(cli, how, run, todo, lib.revision)
     .await
     .with_context(|| format!("run {}", run.id))?;
+  if watch {
+    link::report(cli, before, &named, None).await;
+  }
 
   Ok(Sent {
     run: Some(run.id.clone()),
