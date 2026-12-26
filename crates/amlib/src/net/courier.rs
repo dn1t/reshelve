@@ -32,6 +32,7 @@ fn put_timeout(bytes: usize) -> Duration {
   PUT_TIMEOUT.max(Duration::from_secs(bytes as u64 / 50_000))
 }
 
+#[derive(Clone)]
 pub struct Image {
   pub bytes: Vec<u8>,
   pub kind: &'static str,

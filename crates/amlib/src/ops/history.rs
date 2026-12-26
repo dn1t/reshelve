@@ -6,6 +6,7 @@
 //! because the library has no known way to fetch a custom cover back. All of it is account data.
 
 use crate::net::client::StoreClient;
+use crate::ops::playlists;
 use crate::wire::body;
 use crate::wire::daap::{self, Node};
 use anyhow::{Context, Result, anyhow, bail};
@@ -127,8 +128,8 @@ impl Entry {
 
           wrong.push(format!(
             "{what} is {}, not {}",
-            body::show(&c.code, &seen),
-            body::show(&c.code, new)
+            shown(&c.code, &seen),
+            shown(&c.code, new)
           ));
         }
         None
@@ -140,8 +141,8 @@ impl Entry {
           wrong.push(format!(
             "the server also changed {}: {} -> {}",
             name(&c.code),
-            body::show(&c.code, &c.old),
-            body::show(&c.code, &seen)
+            shown(&c.code, &c.old),
+            shown(&c.code, &seen)
           ));
         }
         _ => {}
@@ -176,7 +177,7 @@ impl Entry {
           return Verdict::Changed(format!(
             "{} is now {}",
             name(&c.code),
-            body::show(&c.code, &seen)
+            shown(&c.code, &seen)
           ));
         }
         // Not ours to restore, unless the server changed it along with our write.
@@ -215,7 +216,7 @@ impl Entry {
         "time": self.time, "state": self.state, "undoes": self.undoes,
         "changes": self.changes.iter().map(|c| json!({
             "code": c.code, "old": daap::hex(&c.old), "new": hex(&c.new), "after": hex(&c.after),
-            "from": body::show(&c.code, &c.old), "to": c.new.as_ref().map(|n| body::show(&c.code, n)),
+            "from": shown(&c.code, &c.old), "to": c.new.as_ref().map(|n| shown(&c.code, n)),
         })).collect::<Vec<_>>(),
     })
   }
@@ -253,16 +254,18 @@ impl Entry {
   }
 }
 
+/// A stored value as a person would read it, whether a song's or a playlist's.
+fn shown(code: &str, bytes: &[u8]) -> String {
+  playlists::show(code, bytes).unwrap_or_else(|| body::show(code, bytes))
+}
+
 /// A code by its field's name.
 fn name(code: &str) -> &str {
-  body::FIELDS.iter().find(|f| f.code == code).map_or(
-    if code == "aeCT" {
-      COVER
-    } else {
-      "the sort form"
-    },
-    |f| f.name,
-  )
+  match body::FIELDS.iter().find(|f| f.code == code) {
+    Some(f) => f.name,
+    None if code == "aeCT" => COVER,
+    None => playlists::field_name(code).unwrap_or("the sort form"),
+  }
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -575,8 +578,8 @@ impl fmt::Display for Entry {
     let how = match self.changes.first() {
       Some(c) => format!(
         ": {} -> {}",
-        body::show(&c.code, &c.old),
-        body::show(&c.code, c.new.as_deref().unwrap_or_default())
+        shown(&c.code, &c.old),
+        shown(&c.code, c.new.as_deref().unwrap_or_default())
       ),
       None => String::new(),
     };

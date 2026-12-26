@@ -1,10 +1,25 @@
-//! Playlists as the library lists them.
+//! Playlist edits, built from what Apple's Windows app was recorded sending.
+//! All go to `/edit` with `mikd` 1 and return the new revision:
+//!
+//! ```text
+//! create  meba { mstc; mlid=0; musr; mikd=1; mlcl { mlit { minm; [ajAR]; meia; aePK; aePs; aePr; [aePD]; [mida { miid … }] } } }
+//! change  mebs { …; mlcl { mlit { miid; minm | aepd | mpco | aePD | mida { miid … } } } }
+//! genius  meba { …; mlcl { mlit { minm; aePK=3; mida { miid … }; aePD; aeGS { miid } } } }   as Apple's iOS code writes it
+//! delete  mebr { …; mida { miid } }
+//! ```
+//!
+//! A change of the songs carries the WHOLE new list, so a list built on an old copy would throw out
+//! what another device added. Hence: read, check that the revision has not moved, send, read back.
 
-use crate::net::client::listed;
-use crate::ops::history::{self, same};
+use crate::net::client::{StoreClient, listed};
+use crate::net::courier::{Courier, Image};
+use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::wire::body;
-use crate::wire::daap::{self, Node};
-use anyhow::{Result, ensure};
+use crate::wire::daap::{self, Node, container, tlv, u8_, u32_};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
 
 const ORDINARY: u8 = 1;
 const SMART: u8 = 2;
@@ -33,21 +48,136 @@ const MORE: [(&str, &str); 6] = [
   (COVER, "cover"),
   (PUBLIC, "visibility"),
 ];
-/// 1 while others can see the playlist: on the profile, by link and in search [capture published.flows].
+/// 1 while others can see the playlist: on the profile, by link and in search [capture published.flows]. Only `--publish` ever sets it.
 const PUBLIC: &str = "ajiv";
 /// How the apps draw the cover: a style, four colors and the color of the name. The server also makes such a cover itself.
 const COVER: &str = "ajAR";
 /// The cover's token. A drawn cover's starts with `rt.`, a photo's is a path the server makes up, unlike a song's [live 2026-12-25].
 const TOKEN: &str = "aeCT";
+const PHOTO: &str = "playlist photo";
+/// Asks the server for a cover of its own, as when a playlist is made.
+const AUTOMATIC: &[u8] = br#"{ "version":"0.1" }"#;
 
 fn all_fields() -> impl Iterator<Item = (&'static str, &'static str)> {
   FIELDS.into_iter().chain(MORE)
+}
+
+const CREATED: &str = "playlist created";
+const DELETED: &str = "playlist deleted";
+
+/// One playlist or folder, for a listing.
+#[derive(Debug)]
+pub struct Info {
+  pub id: u32,
+  pub name: String,
+  pub kind: Kind,
+  /// The folder it is in; 0 at the top level.
+  pub folder: u32,
+  /// The songs, in order; empty for a smart playlist, whose rules decide them.
+  pub songs: Vec<u32>,
+  pub public: bool,
+  pub editable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+  Ordinary,
+  Smart,
+  Genius,
+  Folder,
+  /// Added from Apple Music; the library holds only a link, no name or songs.
+  Added,
+  Special(u8),
+}
+
+/// Every playlist and folder in a listing.
+pub fn list(nodes: &[Node]) -> Result<Vec<Info>> {
+  Ok(
+    List::all(nodes)?
+      .into_iter()
+      .map(|l| Info {
+        id: l.id,
+        name: l.name(),
+        kind: match l.kind {
+          ORDINARY => Kind::Ordinary,
+          SMART => Kind::Smart,
+          GENIUS => Kind::Genius,
+          FOLDER => Kind::Folder,
+          7 => Kind::Added,
+          k => Kind::Special(k),
+        },
+        folder: l.folder(),
+        songs: l.songs(),
+        public: l.public(),
+        editable: l.own,
+      })
+      .collect(),
+  )
+}
+
+/// One change to make.
+pub enum Action {
+  /// A new playlist of these songs, in order.
+  Create {
+    name: String,
+    songs: Vec<u32>,
+    publish: bool,
+  },
+  /// A playlist marked as Genius. Apple does not pick the songs: the caller does.
+  CreateGenius {
+    name: String,
+    seed: u32,
+    songs: Vec<u32>,
+  },
+  CreateFolder {
+    name: String,
+  },
+  /// A smart playlist of the songs whose title contains the text.
+  CreateSmart {
+    name: String,
+    title_contains: String,
+  },
+  /// A playlist or an empty folder. Its songs stay in the library.
+  Delete(u32),
+  Rename(u32, String),
+  Describe(u32, String),
+  /// Add songs at the end.
+  AddSongs(u32, Vec<u32>),
+  /// Take songs out. They stay in the library.
+  RemoveSongs(u32, Vec<u32>),
+  /// Move a song to a place, 1 being the top.
+  MoveSong {
+    playlist: u32,
+    song: u32,
+    place: usize,
+  },
+  /// Move into a folder; 0 is the top level.
+  MoveInto(u32, u32),
+  /// Set the day the playlist was made: `2013-11-21`.
+  SetCreated(u32, String),
+  /// Sort by a column, as Apple numbers them; 8 is the order the songs were put in.
+  SortBy(u32, u8),
+  SortReversed(u32, bool),
+  /// Draw the cover in a style (1 to 9) and own colors: `7:101010,FFD400,FF6A00,202020,FFFFFF`.
+  DrawCover(u32, String),
+  /// Use a picture as the cover.
+  SetPhoto(u32, Image),
+  /// Take a photo off; the server draws a cover of its own.
+  RemovePhoto(u32),
+  /// Replace all rules of a smart playlist with "title contains".
+  SetRule(u32, String),
+  /// Others can see it: on the profile, by link and in search.
+  Publish(u32),
+  Unpublish(u32),
 }
 
 /// One playlist or folder as listed. `row` holds FIELDS and FIXED; a missing one is empty.
 #[derive(Clone)]
 struct List {
   id: u32,
+  kind: u8,
+  /// An ordinary, smart or Genius playlist or a folder that is the user's to edit.
+  own: bool,
   row: Vec<Node>,
 }
 
@@ -80,6 +210,14 @@ impl List {
     String::from_utf8_lossy(&self.get("minm")).into_owned()
   }
 
+  fn folder(&self) -> u32 {
+    ids(&self.get("mpco")).first().copied().unwrap_or(0)
+  }
+
+  fn public(&self) -> bool {
+    self.get(PUBLIC).iter().any(|b| *b != 0)
+  }
+
   fn songs(&self) -> Vec<u32> {
     ids(&self.get("mida"))
   }
@@ -109,7 +247,6 @@ impl List {
       rows.len() as u64 >= daap::find_u64(nodes, "mtco"),
       "the server did not list all playlists; nothing was sent"
     );
-
     rows.into_iter().map(List::read).collect()
   }
 
@@ -121,13 +258,14 @@ impl List {
       .collect();
     let n = |code| daap::find_u64(&fields, code);
     let (id, kind) = (n("miid") as u32, n("aePK") as u8);
+
     ensure!(
       id != 0,
       "a playlist was listed without an id; nothing was sent"
     );
+
     // ajPE is 1 on everything made by hand, public or not, and 0 on Favorite Songs and on what others made.
     let own = [ORDINARY, SMART, GENIUS, FOLDER].contains(&kind) && n("ajPE") != 0;
-
     let codes = FIELDS
       .iter()
       .map(|f| f.0)
@@ -146,6 +284,7 @@ impl List {
           row.retain(|n| !matches!(n, Node::Leaf { code, .. } if code == SEED));
           row.push(leaf(SEED, pack(&seeds)));
         }
+
         // What a smart playlist holds is worked out from its rules.
         if code == "apso" && kind != SMART {
           let songs: Vec<u32> = listed(children)
@@ -162,25 +301,696 @@ impl List {
       }
     }
 
-    Ok(List { id, row })
+    Ok(List { id, kind, own, row })
   }
 }
 
-/// A stored value as a person would read it.
-fn show(code: &str, bytes: &[u8]) -> String {
-  let empty = bytes.iter().all(|b| *b == 0);
-  match code {
-    "mpco" => ids(bytes)
-      .first()
-      .filter(|_| !empty)
-      .map_or("the top level".into(), |f| format!("folder {f}")),
-    "mida" => format!("{:?}", ids(bytes)),
-    PUBLIC => if empty { "private" } else { "public" }.into(),
-    "aePs" if bytes == [8] => "the order the songs were put in".into(),
-    "aePs" => format!("column {}", bytes.first().unwrap_or(&0)),
-    "aePr" => if empty { "normal" } else { "reversed" }.into(),
-    _ => body::show(code, bytes),
+enum Op {
+  /// FIELDS (but no description or folder: those are set afterwards) and FIXED.
+  Create(Vec<Node>),
+  /// Playlist 0 is the one this run has just made.
+  Set(u32, &'static str, Vec<u8>),
+  Delete(u32),
+}
+
+impl Op {
+  fn encode(&self, revision: u32, time: u32) -> Vec<u8> {
+    let songs = |b: &[u8]| {
+      container(
+        "mida",
+        &ids(b)
+          .iter()
+          .flat_map(|i| u32_("miid", *i))
+          .collect::<Vec<_>>(),
+      )
+    };
+
+    let one = |body: &[u8]| container("mlcl", &container("mlit", body));
+
+    let (command, rest) = match self {
+      Op::Create(row) => {
+        let mut b = Vec::new();
+
+        for code in [
+          "minm", "ajAR", "meia", "aePK", "aePs", "aePr", "aePD", "mida", SEED,
+        ] {
+          match (code, history::now(row, code)) {
+            // Asks the server for one of its own covers.
+            ("ajAR", _) if history::now(row, "aePK") == [ORDINARY] => {
+              b.extend(tlv(code, AUTOMATIC))
+            }
+            ("ajAR", _) => {}
+            ("mida", v) if !v.is_empty() => b.extend(songs(&v)),
+            (SEED, v) if !v.is_empty() => b.extend(container(
+              SEED,
+              &ids(&v)
+                .iter()
+                .flat_map(|i| u32_("miid", *i))
+                .collect::<Vec<_>>(),
+            )),
+            (_, v) if !v.is_empty() => b.extend(tlv(code, &v)),
+            _ => {}
+          }
+        }
+
+        ("meba", one(&b))
+      }
+      Op::Set(id, code, v) => {
+        let value = if *code == "mida" {
+          songs(v)
+        } else {
+          tlv(code, v)
+        };
+
+        ("mebs", one(&[u32_("miid", *id), value].concat()))
+      }
+      Op::Delete(id) => ("mebr", songs(&id.to_be_bytes())),
+    };
+
+    container(
+      command,
+      &[
+        u32_("mstc", time),
+        u32_("mlid", 0),
+        u32_("musr", revision),
+        u8_("mikd", 1),
+        rest,
+      ]
+      .concat(),
+    )
   }
+
+  /// The playlists as this leaves them.
+  fn apply(&self, lists: &[List], made: u32) -> Vec<List> {
+    let mut out = lists.to_vec();
+
+    match self {
+      Op::Create(row) => {
+        let kind = history::now(row, "aePK").first().copied().unwrap_or(0);
+        out.push(List {
+          id: made,
+          kind,
+          own: true,
+          row: row.clone(),
+        });
+      }
+      Op::Set(id, code, v) => out
+        .iter_mut()
+        .filter(|l| l.id == *id)
+        .for_each(|l| l.set(code, v)),
+      Op::Delete(id) => out.retain(|l| l.id != *id),
+    }
+
+    out
+  }
+}
+
+const TEXT_AT: usize = 192;
+
+/// The rules "title contains <text>", as the Windows app writes them: a binary property list of the
+/// criteria (`SLst`) and the options (112 bytes: live updating on, limit off). Other rules were not recorded.
+fn title_contains(text: &str) -> Result<Vec<u8>> {
+  let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+  ensure!(
+    !text.is_empty() && text.len() <= 510,
+    "a rule needs 1 to 255 characters"
+  );
+  let mut filter = vec![0u8; TEXT_AT];
+  filter[..12].copy_from_slice(b"SLst\0\x01\0\x01\0\0\0\x01"); // 1 rule
+  filter[139] = 2; // the title
+  filter[140..144].copy_from_slice(&[1, 0, 0, 2]); // text, contains
+  filter[188..].copy_from_slice(&(text.len() as u32).to_be_bytes());
+  filter.extend(text);
+
+  let mut info = vec![0u8; 112];
+  info[..12].copy_from_slice(&[1, 1, 0, 3, 0, 0, 0, 2, 0, 0, 0, 25]);
+  info[19] = 7;
+
+  let data = |b: &[u8]| -> Vec<u8> {
+    match b.len() {
+      n @ 0..=255 => [&[0x4f, 0x10, n as u8], b].concat(),
+      n => [&[0x4f, 0x11, (n >> 8) as u8, n as u8], b].concat(),
+    }
+  };
+
+  Ok(binary_plist(&[
+    vec![0xd3, 1, 2, 3, 4, 5, 6],
+    [b"\x5d", &b"contentFilter"[..]].concat(),
+    [b"\x5f\x10\x16", &b"isDefaultSmartPlaylist"[..]].concat(),
+    [b"\x59", &b"smartInfo"[..]].concat(),
+    data(&filter),
+    vec![8], // false
+    data(&info),
+  ]))
+}
+
+/// The data of a Genius playlist, byte for byte as the Mac wrote it: the seed, no rules, up to 25 songs.
+/// Apple's iOS code sends the seed alone, which the server takes too [live 2026-12-25].
+fn genius_data(seed: u32) -> Vec<u8> {
+  let mut filter = [0u8; 136];
+  filter[..16].copy_from_slice(b"SLst\0\x01\0\x01\0\0\0\0\0\0\0\x01"); // no rules
+  let mut info = [0u8; 112];
+  info[..20].copy_from_slice(&[0, 0, 1, 3, 0, 0, 0, 2, 0, 0, 0, 25, 0, 0, 1, 0, 0, 0, 0, 7]);
+
+  let number = if seed > i32::MAX as u32 {
+    [&[0x13][..], &u64::from(seed).to_be_bytes()].concat()
+  } else {
+    [&[0x12][..], &seed.to_be_bytes()].concat()
+  };
+
+  binary_plist(&[
+    vec![0xd4, 1, 2, 3, 4, 5, 7, 8, 9],
+    [&b"\x5f\x10\x12"[..], b"geniusSeedTrackIDs"].concat(),
+    [&b"\x5d"[..], b"contentFilter"].concat(),
+    [&b"\x5f\x10\x16"[..], b"isDefaultSmartPlaylist"].concat(),
+    [&b"\x59"[..], b"smartInfo"].concat(),
+    vec![0xa1, 6],
+    number,
+    [&[0x4f, 0x10, 136][..], &filter].concat(),
+    vec![8], // false
+    [&[0x4f, 0x10, 112][..], &info].concat(),
+  ])
+}
+
+/// Objects already encoded, the first being the outermost; offsets of 2 bytes, references of 1.
+fn binary_plist(objects: &[Vec<u8>]) -> Vec<u8> {
+  let mut out = b"bplist00".to_vec();
+  let mut at = Vec::new();
+
+  for object in objects {
+    at.extend((out.len() as u16).to_be_bytes());
+    out.extend(object);
+  }
+
+  let table = out.len() as u64;
+  out.extend(at);
+  out.extend([0, 0, 0, 0, 0, 0, 2, 1]);
+  out.extend(
+    [objects.len() as u64, 0, table]
+      .iter()
+      .flat_map(|n| n.to_be_bytes()),
+  );
+  out
+}
+
+/// The text of a rule `title_contains` wrote; None for any other rules.
+fn rule_text(rules: &[u8]) -> Option<String> {
+  let start = rules.windows(4).position(|w| w == b"SLst")?;
+  let n = u32::from_be_bytes(rules.get(start + 188..start + TEXT_AT)?.try_into().ok()?) as usize;
+  let text = rules.get(start + TEXT_AT..start + TEXT_AT + n)?;
+  let text = String::from_utf16(
+    &text
+      .as_chunks::<2>()
+      .0
+      .iter()
+      .map(|c| u16::from_be_bytes(*c))
+      .collect::<Vec<_>>(),
+  )
+  .ok()?;
+
+  (title_contains(&text).ok()? == rules).then_some(text)
+}
+
+pub fn field_name(code: &str) -> Option<&'static str> {
+  all_fields()
+    .find(|f| f.0 == code && code != "minm")
+    .map(|f| f.1)
+}
+
+/// A stored value of FIELDS that songs do not have, as a person would read it.
+pub fn show(code: &str, bytes: &[u8]) -> Option<String> {
+  let empty = bytes.iter().all(|b| *b == 0);
+
+  match code {
+    "mpco" if empty => Some("the top level".into()),
+    "mpco" => ids(bytes).first().map(|f| format!("folder {f}")),
+    "mida" => Some(format!("{:?}", ids(bytes))),
+    PUBLIC => Some(if empty { "private" } else { "public" }.into()),
+    "aePs" if bytes == [8] => Some("the order the songs were put in".into()),
+    "aePs" => Some(format!("column {}", bytes.first().unwrap_or(&0))),
+    COVER if !empty => Some(drawn(bytes)),
+    "aePr" => Some(if empty { "normal" } else { "reversed" }.into()),
+    "aePD" if !empty => Some(
+      rule_text(bytes).map_or(format!("{} bytes of rules", bytes.len()), |t| {
+        format!("title contains {t:?}")
+      }),
+    ),
+    _ => None,
+  }
+}
+
+/// The playlists at one revision, and the songs there are.
+struct Library {
+  revision: u32,
+  lists: Vec<List>,
+  items: Vec<Node>,
+  titles: BTreeMap<u32, String>,
+}
+
+impl Library {
+  async fn read(cli: &StoreClient) -> Result<Library> {
+    // The revision first: anything that changes from here on makes it move.
+    let revision = cli.current_revision(0).await?;
+    let lists = List::all(&cli.playlists().await?)?;
+    let items = cli.items().await?;
+    let songs = listed(&items);
+
+    ensure!(
+      songs.len() as u64 >= daap::find_u64(&items, "mtco"),
+      "the server did not list all songs; nothing was sent"
+    );
+
+    let titles = songs
+      .iter()
+      .filter_map(|s| {
+        Some((
+          daap::find_u32(s, "miid")?,
+          daap::find_str(s, "minm").unwrap_or_default(),
+        ))
+      })
+      .collect();
+
+    Ok(Library {
+      revision,
+      lists,
+      items,
+      titles,
+    })
+  }
+
+  fn find(&self, id: u32) -> Option<&List> {
+    self.lists.iter().find(|l| l.id == id)
+  }
+
+  fn editable(&self, id: u32) -> Result<&List> {
+    let l = self
+      .find(id)
+      .ok_or_else(|| anyhow!("there is no playlist {id}; list the playlists to see them"))?;
+    ensure!(
+      l.own,
+      "{:?} is a special playlist (kind {}), which is left alone",
+      l.name(),
+      l.kind
+    );
+
+    Ok(l)
+  }
+
+  /// A warning about songs that go when the playlist goes.
+  /// A song added to a playlist but never to the library has no "date added", and goes when its last playlist goes [live 2026-12-25].
+  fn songs_only_in(&self, l: &List) -> Option<String> {
+    let bare = |id: u32| {
+      listed(&self.items).iter().any(|s| {
+        daap::find_u32(s, "miid") == Some(id)
+          && daap::find_bytes(s, "asda").is_some_and(|b| b.iter().all(|x| *x == 0))
+      })
+    };
+
+    let held = |id: u32| {
+      self
+        .lists
+        .iter()
+        .any(|x| x.id != l.id && x.kind == ORDINARY && x.songs().contains(&id))
+    };
+
+    let lost: Vec<String> = l
+      .songs()
+      .into_iter()
+      .filter(|s| bare(*s) && !held(*s))
+      .map(|s| format!("{s} {:?}", self.titles.get(&s).map_or("?", String::as_str)))
+      .collect();
+
+    (!lost.is_empty()).then(|| format!("{} song(s) are only in this playlist, not in the library, and will go with it; undo cannot bring them back: {}", lost.len(), lost.join(", ")))
+  }
+
+  fn deletable(&self, id: u32) -> Result<&List> {
+    let l = self.editable(id)?;
+    ensure!(
+      l.kind != GENIUS,
+      "{:?} is a Genius playlist, which is not deleted, as Apple would not make it again; delete it in Music",
+      l.name()
+    );
+    let inside: Vec<String> = self
+      .lists
+      .iter()
+      .filter(|x| x.folder() == id)
+      .map(List::name)
+      .collect();
+    ensure!(
+      inside.is_empty(),
+      "the folder {:?} is not empty: {}. What happens to them is not known, so move or delete them first",
+      l.name(),
+      inside.join(", ")
+    );
+
+    Ok(l)
+  }
+
+  fn check_folder(&self, id: u32) -> Result<()> {
+    ensure!(
+      id == 0 || self.editable(id)?.kind == FOLDER,
+      "{id} is not a folder"
+    );
+    Ok(())
+  }
+
+  fn check_songs(&self, songs: &[u32]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+
+    for s in songs {
+      ensure!(
+        self.titles.contains_key(s),
+        "song {s} is not in this library"
+      );
+      ensure!(seen.insert(s), "song {s} is given twice");
+    }
+
+    Ok(())
+  }
+
+  fn show(&self, code: &str, bytes: &[u8]) -> String {
+    let title = |s: &u32| {
+      self
+        .titles
+        .get(s)
+        .map_or(format!("[{s}]"), |t| format!("{t:?}"))
+    };
+
+    match code {
+      SEED => ids(bytes).iter().map(title).collect::<Vec<_>>().join(", "),
+      "mida" => format!(
+        "{} song(s): {}",
+        bytes.len() / 4,
+        ids(bytes).iter().map(title).collect::<Vec<_>>().join(", ")
+      ),
+      "mpco" => self
+        .find(ids(bytes).first().copied().unwrap_or(0))
+        .map_or("the top level".into(), |f| {
+          format!("in folder {:?}", f.name())
+        }),
+      _ => body::show(code, bytes),
+    }
+  }
+}
+
+/// An entry for every field at once: a playlist made (`old` empty) or deleted (`new` empty).
+fn whole(what: &str, id: u32, name: &str, old: &[Node], new: &[Node]) -> Entry {
+  let codes = FIELDS.iter().map(|f| f.0).chain(FIXED);
+  Entry::new(
+    what,
+    id,
+    name,
+    codes
+      .map(|c| Change::of(old, c, Some(history::now(new, c))))
+      .collect(),
+  )
+}
+
+fn setting(l: &List, code: &'static str, new: Vec<u8>) -> (Op, Entry) {
+  let what = format!(
+    "playlist {}",
+    all_fields().find(|f| f.0 == code).expect("a field").1
+  );
+  (
+    Op::Set(l.id, code, new.clone()),
+    Entry::new(
+      &what,
+      l.id,
+      &l.name(),
+      vec![Change::of(&l.row, code, Some(new))],
+    ),
+  )
+}
+
+fn deletion(l: &List) -> (Op, Entry) {
+  (
+    Op::Delete(l.id),
+    whole(DELETED, l.id, &l.name(), &l.row, &[]),
+  )
+}
+
+/// Private first, as in the recording: what becomes of the page of a public playlist that is deleted is not known.
+fn hidden_first(l: &List) -> Option<(Op, Entry)> {
+  l.public().then(|| setting(l, PUBLIC, vec![0]))
+}
+
+fn creation(name: &str, kind: u8, time: u32, more: Option<Node>) -> Result<(Op, Entry)> {
+  ensure!(!name.trim().is_empty(), "a playlist needs a name");
+  let mut row = vec![
+    leaf("minm", name.into()),
+    leaf("aePK", vec![kind]),
+    leaf("aePs", vec![8]),
+    leaf("aePr", vec![0]),
+    leaf("meia", time.to_be_bytes().into()),
+  ];
+  row.extend(more);
+
+  Ok((Op::Create(row.clone()), whole(CREATED, 0, name, &[], &row)))
+}
+
+/// `7:101010,FFD400,FF6A00,202020,FFFFFF` as Apple's app writes it.
+fn recipe(typed: &str) -> Result<Vec<u8>> {
+  let read = || {
+    let (style, colors) = typed.split_once(':')?;
+    let style = style.parse::<u8>().ok().filter(|n| (1..=9).contains(n))?;
+    let c: Vec<String> = colors
+      .split(',')
+      .map(|c| c.trim().trim_start_matches('#').to_uppercase())
+      .collect();
+
+    (c.len() == 5
+      && c
+        .iter()
+        .all(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit())))
+    .then_some((style, c))
+  };
+
+  let (style, c) = read().ok_or_else(|| anyhow!("a drawn cover takes a style from 1 to 9 and five colors, like 7:101010,FFD400,FF6A00,202020,FFFFFF, not {typed:?}"))?;
+
+  Ok(format!(r#"{{"version":"1.0","expressionId":{style},"colorInfo":{{"color1":"{}","color2":"{}","color3":"{}","color4":"{}"}},"textColor":"{}"}}"#, c[0], c[1], c[2], c[3], c[4]).into_bytes())
+}
+
+/// The other way round.
+fn drawn(bytes: &[u8]) -> String {
+  let v: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+  let c = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_string();
+  let colors: Vec<String> = ["color1", "color2", "color3", "color4"]
+    .iter()
+    .map(|k| c(&v["colorInfo"][k]))
+    .chain([c(&v["textColor"])])
+    .collect();
+
+  format!("{}:{}", v["expressionId"], colors.join(","))
+}
+
+fn steps(action: &Action, lib: &Library, time: u32) -> Result<Vec<(Op, Entry)>> {
+  let mut steps = vec![wanted(action, lib, time)?];
+
+  match action {
+    // Apple's app makes it private and publishes it with an edit of its own; the request that makes it says nothing about this.
+    Action::Create {
+      name,
+      publish: true,
+      ..
+    } => {
+      let new = List {
+        id: 0,
+        kind: ORDINARY,
+        own: true,
+        row: vec![leaf("minm", name.clone().into())],
+      };
+
+      steps.push(setting(&new, PUBLIC, vec![1]));
+    }
+    Action::Delete(id) => {
+      steps.splice(0..0, lib.find(*id).and_then(hidden_first));
+    }
+    _ => {}
+  }
+
+  Ok(steps)
+}
+
+fn a_name(name: &str) -> Result<Vec<u8>> {
+  ensure!(!name.trim().is_empty(), "a playlist needs a name");
+  Ok(name.into())
+}
+
+/// The songs of a list that can be changed song by song.
+fn songs_of(lib: &Library, id: u32) -> Result<(&List, Vec<u32>)> {
+  let l = lib.editable(id)?;
+  ensure!(
+    [ORDINARY, GENIUS].contains(&l.kind),
+    "{:?} is not an ordinary playlist, so its songs cannot be changed",
+    l.name()
+  );
+
+  Ok((l, l.songs()))
+}
+
+fn place(l: &List, songs: &[u32], s: u32) -> Result<usize> {
+  let at: Vec<usize> = (0..songs.len()).filter(|i| songs[*i] == s).collect();
+  match at[..] {
+    [one] => Ok(one),
+    [] => bail!("song {s} is not in {:?}", l.name()),
+    _ => bail!(
+      "song {s} is in {:?} more than once, so it is not clear which one is meant",
+      l.name()
+    ),
+  }
+}
+
+/// A setting that a Genius playlist and a folder do not have.
+fn sortable(lib: &Library, id: u32) -> Result<&List> {
+  let l = lib.editable(id)?;
+  ensure!(
+    l.kind != GENIUS,
+    "{:?} is a Genius playlist: only its name, description and songs can be changed",
+    l.name()
+  );
+
+  Ok(l)
+}
+
+fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
+  Ok(match action {
+    Action::Create { name, songs, .. } => {
+      lib.check_songs(songs)?;
+      creation(name, ORDINARY, time, Some(leaf("mida", pack(songs))))?
+    }
+    Action::CreateGenius { name, seed, songs } => {
+      lib.check_songs(&[*seed])?;
+      lib.check_songs(songs)?;
+      let songs: Vec<u32> = [*seed]
+        .into_iter()
+        .chain(songs.iter().copied().filter(|s| s != seed))
+        .collect();
+      ensure!(
+        songs.len() > 1,
+        "a Genius playlist needs songs besides the one it starts from"
+      );
+
+      let (op, _) = creation(name, GENIUS, time, Some(leaf("mida", pack(&songs))))?;
+      let Op::Create(mut row) = op else {
+        unreachable!()
+      };
+
+      row.extend([leaf("aePD", genius_data(*seed)), leaf(SEED, pack(&[*seed]))]);
+
+      (Op::Create(row.clone()), whole(CREATED, 0, name, &[], &row))
+    }
+    Action::CreateFolder { name } => creation(name, FOLDER, time, None)?,
+    Action::CreateSmart {
+      name,
+      title_contains: text,
+    } => creation(name, SMART, time, Some(leaf("aePD", title_contains(text)?)))?,
+    Action::Delete(id) => deletion(lib.deletable(*id)?),
+    Action::Rename(id, name) => setting(lib.editable(*id)?, "minm", a_name(name)?),
+    Action::Describe(id, text) => {
+      let l = lib.editable(*id)?;
+      ensure!(l.kind != FOLDER, "a folder has no description");
+      setting(l, "aepd", text.clone().into())
+    }
+    Action::AddSongs(id, more) => {
+      let (l, mut songs) = songs_of(lib, *id)?;
+      lib.check_songs(more)?;
+
+      if let Some(s) = more.iter().find(|s| songs.contains(s)) {
+        bail!("song {s} is already in {:?}", l.name());
+      }
+
+      songs.extend(more);
+      setting(l, "mida", pack(&songs))
+    }
+    Action::RemoveSongs(id, gone) => {
+      let (l, mut songs) = songs_of(lib, *id)?;
+
+      for s in gone {
+        songs.remove(place(l, &songs, *s)?);
+      }
+
+      ensure!(
+        !songs.is_empty(),
+        "that would leave {:?} without songs, which was not recorded; delete the playlist instead",
+        l.name()
+      );
+      setting(l, "mida", pack(&songs))
+    }
+
+    Action::MoveSong {
+      playlist,
+      song,
+      place: to,
+    } => {
+      let (l, mut songs) = songs_of(lib, *playlist)?;
+      let from = place(l, &songs, *song)?;
+      ensure!(
+        (1..=songs.len()).contains(to),
+        "place {to} is not between 1 and {}",
+        songs.len()
+      );
+      let s = songs.remove(from);
+      songs.insert(to - 1, s);
+      setting(l, "mida", pack(&songs))
+    }
+    Action::MoveInto(id, folder) => {
+      let l = sortable(lib, *id)?;
+      ensure!(
+        l.kind != FOLDER,
+        "moving a folder into a folder was not recorded, so it is not done"
+      );
+      lib.check_folder(*folder)?;
+      setting(l, "mpco", folder.to_be_bytes().into())
+    }
+    Action::SetCreated(id, day) => setting(
+      sortable(lib, *id)?,
+      "meia",
+      body::Field::named("lastPlayed")?.encode(day)?, // the same kind of day
+    ),
+    Action::SortBy(id, column) => {
+      let l = sortable(lib, *id)?;
+      ensure!(l.kind != FOLDER, "a folder has no sorting");
+      setting(l, "aePs", vec![*column])
+    }
+    Action::SortReversed(id, on) => {
+      let l = sortable(lib, *id)?;
+      ensure!(l.kind != FOLDER, "a folder has no sorting");
+      setting(l, "aePr", vec![u8::from(*on)])
+    }
+    Action::DrawCover(id, typed) => {
+      let l = sortable(lib, *id)?;
+      ensure!(
+        l.kind == ORDINARY,
+        "{:?} is not an ordinary playlist; only those were seen with a drawn cover",
+        l.name()
+      );
+      setting(l, COVER, recipe(typed)?)
+    }
+    Action::SetRule(id, text) => {
+      let l = sortable(lib, *id)?;
+      ensure!(l.kind == SMART, "{:?} is not a smart playlist", l.name());
+      setting(l, "aePD", title_contains(text)?)
+    }
+    Action::Publish(id) => {
+      let l = sortable(lib, *id)?;
+      ensure!(
+        l.kind == ORDINARY,
+        "{:?} is not an ordinary playlist; only those were recorded being made public",
+        l.name()
+      );
+      setting(l, PUBLIC, vec![1])
+    }
+    Action::Unpublish(id) => setting(sortable(lib, *id)?, PUBLIC, vec![0]),
+    Action::SetPhoto(..) | Action::RemovePhoto(_) => bail!("a photo is not an edit"),
+  })
+}
+
+pub fn now() -> Result<u32> {
+  Ok(
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)?
+      .as_secs() as u32,
+  )
 }
 
 /// Where two states of the playlists differ, in words.
@@ -197,21 +1007,814 @@ fn differences(want: &[List], got: &[List]) -> Vec<String> {
             format!(
               "{:?}: {name} is {}, not {}",
               w.name(),
-              show(code, &g.get(code)),
-              show(code, &w.get(code))
+              body::show(code, &g.get(code)),
+              body::show(code, &w.get(code))
             )
           }),
       ),
     }
   }
+
   out.extend(
     got
       .iter()
       .filter(|g| !want.iter().any(|w| w.id == g.id))
       .map(|g| format!("{:?} was not there before", g.name())),
   );
-
   out
+}
+
+/// What a change comes to. Nothing has been sent.
+pub struct Plan {
+  lib: Library,
+  work: Work,
+  /// The writes, to show before `apply`.
+  pub entries: Vec<Entry>,
+  /// Things the user should know before agreeing.
+  pub notes: Vec<String>,
+}
+
+enum Work {
+  Steps(Vec<Op>),
+  Photo(PhotoChange),
+}
+
+impl Plan {
+  /// Whether applying this lets others see something.
+  pub fn makes_public(&self) -> bool {
+    matches!(&self.work, Work::Steps(ops) if ops.iter().any(|op| matches!(op, Op::Set(_, PUBLIC, v) if v == &[1])))
+  }
+}
+
+fn stepped(lib: Library, steps: Vec<(Op, Entry)>, mut notes: Vec<String>) -> Plan {
+  let steps: Vec<_> = steps
+    .into_iter()
+    .filter(|(op, e)| !matches!(op, Op::Set(..)) || e.changes_something())
+    .collect();
+
+  for (op, _) in &steps {
+    if let Op::Set(_, "aepd" | "mpco", v) = op
+      && v.iter().all(|b| *b == 0)
+    {
+      notes.push(
+        "Apple's app was never recorded doing this, so the result is checked but not certain"
+          .into(),
+      );
+    }
+
+    match op {
+      Op::Set(_, PUBLIC, v) if v == &[1] => notes.push(
+        "others will see it: the playlist, its name and its songs, on your Apple Music profile, by link and in search".into(),
+      ),
+      Op::Set(id, "mida", _) if lib.find(*id).is_some_and(|l| l.kind == GENIUS) => notes.push(
+        "a Genius playlist: Refresh in Music on the Mac replaces these songs there with Genius's own choice".into(),
+      ),
+      Op::Set(id, code, _) if *code != PUBLIC && lib.find(*id).is_some_and(List::public) => {
+        notes.push("this playlist is public, so others will see the change".into())
+      }
+      _ => {}
+    }
+  }
+
+  let (ops, entries) = steps.into_iter().unzip();
+
+  Plan {
+    lib,
+    work: Work::Steps(ops),
+    entries,
+    notes,
+  }
+}
+
+/// Work out what an action would do. Read-only. `history` is where writes are recorded.
+pub async fn prepare(cli: &StoreClient, history: &Path, action: Action) -> Result<Plan> {
+  let lib = Library::read(cli).await?;
+
+  if let Some(change) = photo_change(&action, &lib)? {
+    return photo_plan(history, lib, change);
+  }
+
+  let mut notes = Vec::new();
+
+  if let Action::Delete(id) = &action {
+    notes.extend(lib.songs_only_in(lib.deletable(*id)?));
+  }
+
+  let steps = steps(&action, &lib, now()?)?;
+
+  Ok(stepped(lib, steps, notes))
+}
+
+/// Do the steps one by one, each checked against a new listing. Returns the run's name in the
+/// history; None if there was nothing to change. `allow_public` must be set for anything that lets
+/// others see a playlist. A photo goes up through `courier`.
+pub async fn apply(
+  cli: &StoreClient,
+  history: &Path,
+  plan: Plan,
+  courier: Option<&Courier<'_>>,
+  allow_public: bool,
+) -> Result<Option<String>> {
+  ensure!(
+    !cli.is_dry_run(),
+    "this client is a dry run, so nothing can be sent"
+  );
+  ensure!(
+    allow_public || !plan.makes_public(),
+    "this shows the playlist to others: on your Apple Music profile, by link and in search. Nothing was sent"
+  );
+
+  let Plan {
+    mut lib,
+    work,
+    entries,
+    ..
+  } = plan;
+
+  let ops = match work {
+    Work::Photo(change) => {
+      return photo(cli, history, lib, change, courier).await.map(Some);
+    }
+    Work::Steps(ops) => ops,
+  };
+
+  if ops.is_empty() {
+    return Ok(None);
+  }
+
+  let mut run = Run::begin(history, cli, &lib.items).await?;
+  let id = run.id.clone();
+  perform(cli, &mut lib, &mut run, ops.into_iter().zip(entries))
+    .await
+    .with_context(|| format!("run {id}"))?;
+
+  Ok(Some(id))
+}
+
+async fn perform(
+  cli: &StoreClient,
+  lib: &mut Library,
+  run: &mut Run,
+  steps: impl Iterator<Item = (Op, Entry)>,
+) -> Result<()> {
+  let mut made = 0;
+
+  for (mut op, mut e) in steps {
+    if let Op::Set(id @ 0, ..) = &mut op {
+      (*id, e.song) = (made, made);
+    }
+
+    let current = cli.current_revision(0).await?;
+    ensure!(
+      current == lib.revision,
+      "the library was changed elsewhere meanwhile (revision {} -> {current}); this step was not sent. Run it again",
+      lib.revision
+    );
+
+    let at = run.plan(e, lib.revision)?;
+
+    let reply = match cli.send_edit(&op.encode(lib.revision, now()?)).await {
+      Ok(r) => r,
+      Err(e) => {
+        run.finish(at, "failed, may or may not have been applied")?;
+        return Err(e);
+      }
+    };
+
+    if let Op::Create(_) = op {
+      made = daap::find_u32(&reply, "miid").unwrap_or(0);
+      run.entries[at].song = made;
+      run.finish(at, "sent")?; // the id must not get lost
+      ensure!(
+        made != 0,
+        "the server gave the new playlist no id; look for it in the list of playlists"
+      );
+    }
+
+    let want = op.apply(&lib.lists, made);
+    let mut wrong = Vec::new();
+
+    for attempt in 0..3 {
+      if attempt > 0 {
+        tokio::time::sleep(Duration::from_secs(2)).await; // the listing can lag an edit by a moment
+      }
+
+      lib.lists = List::all(&cli.playlists().await?)?;
+      wrong = differences(&want, &lib.lists);
+
+      // Only looked at when set: the server also draws covers on its own.
+      if let Op::Set(id, COVER, v) = &op
+        && lib.find(*id).is_some_and(|l| l.get(COVER) != *v)
+      {
+        wrong.push("the cover was not taken".into());
+      }
+
+      if wrong.is_empty() {
+        break;
+      }
+    }
+
+    let revision = daap::find_u32(&reply, "musr").unwrap_or(0);
+    if revision != lib.revision + 1 {
+      wrong.push(format!(
+        "something else changed the library at the same moment (revision {} -> {revision}); check the playlist",
+        lib.revision
+      ));
+    }
+
+    lib.revision = revision;
+
+    if !wrong.is_empty() {
+      run.finish(at, &format!("sent, but {}", wrong.join("; ")))?;
+      bail!(
+        "the playlists are not as this should leave them:\n  {}",
+        wrong.join("\n  ")
+      );
+    }
+
+    run.finish(at, "confirmed")?;
+  }
+
+  Ok(())
+}
+
+/// A change of a cover where a photo comes or goes. A photo has its own way to the server, so this is not an Op.
+struct PhotoChange {
+  playlist: u32,
+  new: Cover,
+  undoes: Option<String>,
+}
+
+enum Cover {
+  Photo(Image),
+  /// A recipe, or AUTOMATIC.
+  Drawn(Vec<u8>),
+}
+
+fn is_photo(token: &[u8]) -> bool {
+  !token.is_empty() && !token.starts_with(b"rt.")
+}
+
+/// The copy of a photo this tool sent, by the token the server gave it.
+fn kept_photo(root: &Path, token: &[u8]) -> Option<std::path::PathBuf> {
+  let sent = |e: &Entry| {
+    (e.what == PHOTO && e.changes.first()?.after.as_deref() == Some(token))
+      .then(|| e.changes[0].new.clone())?
+  };
+
+  let runs = std::fs::read_dir(root)
+    .ok()?
+    .flatten()
+    .filter_map(|d| history::load(root, d.file_name().to_str()?).ok());
+  let mut hashes = runs
+    .flat_map(|(_, entries)| entries)
+    .filter_map(|e| sent(&e));
+
+  hashes.find_map(|sha| history::cover(root, &sha))
+}
+
+fn photo_change(action: &Action, lib: &Library) -> Result<Option<PhotoChange>> {
+  let on_photo = |id| lib.find(id).is_some_and(|l| is_photo(&l.get(TOKEN)));
+
+  let (playlist, new) = match action {
+    Action::SetPhoto(id, image) => (*id, Cover::Photo(image.clone().for_playlist())),
+    Action::DrawCover(id, typed) if on_photo(*id) => (*id, Cover::Drawn(recipe(typed)?)),
+    Action::RemovePhoto(id) => {
+      ensure!(
+        lib.find(*id).is_none() || on_photo(*id),
+        "playlist {id} has no photo"
+      );
+      (*id, Cover::Drawn(AUTOMATIC.into()))
+    }
+    _ => return Ok(None),
+  };
+
+  Ok(Some(PhotoChange {
+    playlist,
+    new,
+    undoes: None,
+  }))
+}
+
+/// How a cover is put in words.
+fn worded(token: &[u8], recipe: &[u8]) -> String {
+  match is_photo(token) {
+    true => "a photo".to_string(),
+    false
+      if token.is_empty()
+        && !recipe.is_empty()
+        && !drawn(recipe).starts_with(|c: char| c.is_ascii_digit())
+        && recipe != AUTOMATIC =>
+    {
+      "none".into()
+    }
+    false if recipe.is_empty() || recipe == AUTOMATIC => "the server's own".into(),
+    false => drawn(recipe),
+  }
+}
+
+/// The change of a photo, as entries to show and notes.
+fn photo_plan(history: &Path, lib: Library, change: PhotoChange) -> Result<Plan> {
+  let l = lib.editable(change.playlist)?;
+  ensure!(
+    l.kind == ORDINARY,
+    "{:?} is not an ordinary playlist; only those were seen with a cover of their own",
+    l.name()
+  );
+  let (old_token, old_recipe) = (l.get(TOKEN), l.get(COVER));
+  let copy = kept_photo(history, &old_token);
+
+  // In the journal `new` is the photo's SHA-256, under which its copy is kept; `after` is the token.
+  let (new_token, new_recipe) = match &change.new {
+    Cover::Photo(i) => (i.sha256_hex().to_lowercase().into_bytes(), vec![]),
+    Cover::Drawn(r) => (vec![], r.clone()),
+  };
+
+  let name = |p: &std::path::Path| p.file_name().map(|n| n.as_encoded_bytes().to_vec());
+  let same_photo = is_photo(&old_token)
+    && !new_token.is_empty()
+    && copy.as_deref().and_then(name).as_ref() == Some(&new_token);
+
+  let mut notes = Vec::new();
+
+  if l.public() {
+    notes.push("this playlist is public, so others will see the change".into());
+  }
+
+  if is_photo(&old_token) && copy.is_none() {
+    notes.push(
+      "this cannot be undone: the present photo was not sent from here, so there is no copy".into(),
+    );
+  }
+
+  let mut entries = Vec::new();
+
+  if !same_photo {
+    let changes = vec![
+      Change {
+        code: TOKEN.into(),
+        old: old_token,
+        new: Some(new_token),
+        after: None,
+      },
+      Change {
+        code: COVER.into(),
+        old: old_recipe,
+        new: Some(new_recipe),
+        after: None,
+      },
+    ];
+    let mut e = Entry::new(PHOTO, l.id, &l.name(), changes);
+    e.undoes = change.undoes.clone();
+    entries.push(e);
+  }
+
+  let work = if same_photo {
+    Work::Steps(vec![])
+  } else {
+    Work::Photo(change)
+  };
+
+  Ok(Plan {
+    lib,
+    work,
+    entries,
+    notes,
+  })
+}
+
+/// Send it and read it back. The photo is kept beside the journal, so that it can be put back.
+async fn photo(
+  cli: &StoreClient,
+  history: &Path,
+  lib: Library,
+  change: PhotoChange,
+  courier: Option<&Courier<'_>>,
+) -> Result<String> {
+  let l = lib.editable(change.playlist)?;
+  let (old_token, old_recipe) = (l.get(TOKEN), l.get(COVER));
+
+  let (new_token, new_recipe) = match &change.new {
+    Cover::Photo(i) => (i.sha256_hex().to_lowercase().into_bytes(), vec![]),
+    Cover::Drawn(r) => (vec![], r.clone()),
+  };
+
+  if matches!(change.new, Cover::Photo(_)) {
+    ensure!(courier.is_some(), "a photo needs a courier to go up");
+  }
+
+  let mut run = Run::begin(history, cli, &lib.items).await?;
+
+  if let Cover::Photo(i) = &change.new {
+    run.keep_cover(&i.sha256_hex(), &i.bytes)?;
+  }
+
+  let current = cli.current_revision(0).await?;
+  ensure!(
+    current == lib.revision,
+    "the library was changed elsewhere meanwhile (revision {} -> {current}); nothing was sent. Run it again",
+    lib.revision
+  );
+
+  let changes = vec![
+    Change {
+      code: TOKEN.into(),
+      old: old_token.clone(),
+      new: Some(new_token),
+      after: None,
+    },
+    Change {
+      code: COVER.into(),
+      old: old_recipe,
+      new: Some(new_recipe),
+      after: None,
+    },
+  ];
+  let mut e = Entry::new(PHOTO, l.id, &l.name(), changes);
+  e.undoes = change.undoes;
+
+  let at = run.plan(e, lib.revision)?;
+
+  let sent = match &change.new {
+    Cover::Photo(i) => {
+      let courier = courier.expect("checked above");
+      match courier.upload(l.id, i).await {
+        // It knows the file from an earlier time and leaves the cover as it is [live 2026-12-25].
+        Ok(false) => {
+          log::info!(
+            "sending the picture again with a comment in the file, so that the server takes it"
+          );
+          courier.upload(l.id, &i.stamped(&run.id)).await.map(drop)
+        }
+        other => other.map(drop),
+      }
+    }
+    Cover::Drawn(r) => cli
+      .send_edit(&Op::Set(l.id, COVER, r.clone()).encode(lib.revision, now()?))
+      .await
+      .map(drop),
+  };
+
+  if let Err(e) = sent {
+    run.finish(at, "failed, may or may not have been applied")?;
+    return Err(e.context(format!("run {}", run.id)));
+  }
+
+  let mut wrong = Vec::new();
+
+  for attempt in 0..5 {
+    if attempt > 0 {
+      tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    let lists = List::all(&cli.playlists().await?)?;
+    wrong = differences(&lib.lists, &lists);
+    let (token, recipe) = lists
+      .iter()
+      .find(|x| x.id == l.id)
+      .map(|x| (x.get(TOKEN), x.get(COVER)))
+      .unwrap_or_default();
+
+    let taken = match &change.new {
+      Cover::Photo(_) => is_photo(&token) && token != old_token,
+      Cover::Drawn(r) => !is_photo(&token) && (*r == AUTOMATIC || recipe == *r),
+    };
+
+    if !taken {
+      wrong.push(format!("the cover is {}", worded(&token, &recipe)));
+    }
+
+    for (c, v) in run.entries[at].changes.iter_mut().zip([token, recipe]) {
+      c.after = Some(v);
+    }
+
+    if wrong.is_empty() {
+      run.finish(at, "confirmed")?;
+      return Ok(run.id.clone());
+    }
+  }
+
+  run.finish(at, &format!("sent, but {}", wrong.join("; ")))?;
+  bail!(
+    "the playlists are not as this should leave them:\n  {}",
+    wrong.join("\n  ")
+  )
+}
+
+/// Put the cover back that a PHOTO entry replaced.
+fn photo_back(
+  root: &Path,
+  force: bool,
+  lib: &Library,
+  e: &Entry,
+  of: String,
+) -> Result<Option<PhotoChange>> {
+  let l = lib.editable(e.song)?;
+  let [token, recipe] = &e.changes[..] else {
+    bail!("write {of} is damaged")
+  };
+
+  let (now, now_recipe) = (l.get(TOKEN), l.get(COVER));
+  let ours = token.after.as_ref() == Some(&now);
+  let already =
+    now == token.old || (!is_photo(&token.old) && !is_photo(&now) && now_recipe == recipe.old);
+
+  if already {
+    return Ok(None);
+  }
+
+  ensure!(
+    ours || force,
+    "the cover was changed after this write; force puts the old one back anyway"
+  );
+
+  let new = if is_photo(&token.old) {
+    let file = kept_photo(root, &token.old)
+      .ok_or_else(|| anyhow!("there is no copy of the old photo, so it cannot be put back"))?;
+    Cover::Photo(Image::load(&file)?.for_playlist())
+  } else {
+    Cover::Drawn(if recipe.old.is_empty() {
+      AUTOMATIC.into()
+    } else {
+      recipe.old.clone()
+    })
+  };
+
+  Ok(Some(PhotoChange {
+    playlist: l.id,
+    new,
+    undoes: Some(of),
+  }))
+}
+
+/// Work out how to take back playlist writes. `entries` are the chosen ones of run `id`: all of
+/// it, or one. `force` also undoes what was changed since. Read-only; send with `apply`.
+pub async fn undo(
+  cli: &StoreClient,
+  history: &Path,
+  id: &str,
+  entries: &[Entry],
+  force: bool,
+) -> Result<Plan> {
+  let lib = Library::read(cli).await?;
+
+  if let [e] = entries
+    && e.what == PHOTO
+  {
+    return match photo_back(history, force, &lib, e, format!("{id}:{}", e.n))? {
+      Some(change) => photo_plan(history, lib, change),
+      None => Ok(stepped(lib, vec![], vec![])),
+    };
+  }
+
+  let mode = Mode { force, history };
+  let (mut steps, mut notes) = (Vec::new(), Vec::new());
+
+  match entries.iter().find(|e| e.what == CREATED) {
+    // What the run did to the playlist after making it goes with it.
+    Some(e) => {
+      ensure!(
+        e.song != 0,
+        "it is not known which playlist this made; look for {:?} in the list of playlists",
+        e.title
+      );
+
+      let Some(l) = lib.find(e.song) else {
+        notes.push(format!("already gone: {} {:?}", e.song, e.title));
+        return Ok(stepped(lib, vec![], notes));
+      };
+
+      steps.extend(hidden_first(l));
+      let mut made = List {
+        row: vec![],
+        ..l.clone()
+      };
+
+      for c in entries
+        .iter()
+        .filter(|x| x.song == e.song)
+        .flat_map(|x| &x.changes)
+      {
+        made.set(&c.code, c.new.as_deref().unwrap_or_default());
+      }
+
+      let since = differences(&[made], std::slice::from_ref(l));
+      ensure!(
+        since.is_empty() || force,
+        "changed after this write, so it was not deleted: {}. Force deletes it anyway",
+        since.join("; ")
+      );
+
+      // Other Genius playlists stay out of reach; this one was made from here.
+      let (op, mut undone) = deletion(if l.kind == GENIUS {
+        l
+      } else {
+        lib.deletable(e.song)?
+      });
+      undone.undoes = Some(format!("{id}:{}", e.n));
+      steps.push((op, undone));
+    }
+    None => {
+      for e in entries {
+        let of = format!("{id}:{}", e.n);
+
+        if e.changes.iter().any(|c| c.code == PUBLIC)
+          && entries
+            .iter()
+            .any(|d| d.what == DELETED && d.song == e.song)
+        {
+          notes
+            .push("it was public; it comes back private. Publish it again if you want that".into());
+          continue;
+        }
+
+        if e.what == DELETED {
+          steps.extend(rebuild(&mode, &lib, e, of, &mut notes)?);
+        } else {
+          steps.extend(set_back(&mode, &lib, e, of)?);
+        }
+      }
+    }
+  }
+
+  Ok(stepped(lib, steps, notes))
+}
+
+/// How an undo treats what changed since.
+struct Mode<'a> {
+  force: bool,
+  history: &'a Path,
+}
+
+/// Songs of an old list that can still be put in; a missing one is only left out with --force.
+fn still_there(mode: &Mode<'_>, lib: &Library, songs: &[u8]) -> Result<Vec<u8>> {
+  let (here, gone): (Vec<u32>, Vec<u32>) = ids(songs)
+    .into_iter()
+    .partition(|s| lib.titles.contains_key(s));
+  ensure!(
+    gone.is_empty() || mode.force,
+    "{} of the songs are no longer in the library: {gone:?}. force goes on without them",
+    gone.len()
+  );
+  ensure!(
+    !here.is_empty(),
+    "none of the songs are left, and a playlist without songs was not recorded"
+  );
+
+  Ok(pack(&here))
+}
+
+fn set_back(mode: &Mode<'_>, lib: &Library, e: &Entry, of: String) -> Result<Option<(Op, Entry)>> {
+  let l = lib.editable(e.song)?;
+  let mut old = match e.judge(&l.row, mode.force) {
+    Verdict::Already => return Ok(None),
+    Verdict::Changed(now) => {
+      bail!("{now}, changed after this write; force puts the old value back anyway")
+    }
+    Verdict::Restore(back) => back.into_iter().next().expect("one change").1,
+  };
+
+  let code = all_fields()
+    .map(|f| f.0)
+    .find(|c| *c == e.changes[0].code)
+    .ok_or_else(|| anyhow!("write {of} is damaged"))?;
+
+  match code {
+    "mida" => old = still_there(mode, lib, &old)?,
+    PUBLIC => ensure!(
+      old.iter().all(|b| *b == 0),
+      "undoing this would make {:?} public again, which an undo never does. Publish it if you want that",
+      l.name()
+    ),
+    "mpco" => {
+      // The field is missing at the top level.
+      old.resize(4, 0);
+      lib.check_folder(ids(&old)[0])?;
+    }
+    _ => {}
+  }
+
+  let (op, mut undone) = setting(l, code, old);
+  undone.undoes = Some(of);
+
+  Ok(Some((op, undone)))
+}
+
+/// Make a deleted playlist again. It is a new one to the server: another id, and a cover the server picks.
+fn rebuild(
+  mode: &Mode<'_>,
+  lib: &Library,
+  e: &Entry,
+  of: String,
+  notes: &mut Vec<String>,
+) -> Result<Vec<(Op, Entry)>> {
+  let old = |code: &str| {
+    e.changes
+      .iter()
+      .find(|c| c.code == code)
+      .map(|c| c.old.clone())
+      .unwrap_or_default()
+  };
+
+  if lib.find(e.song).is_some() {
+    notes.push(format!("still there: {} {:?}", e.song, e.title));
+    return Ok(vec![]);
+  }
+
+  if let Some(l) = history::undone_by(mode.history, &of)
+    .into_iter()
+    .find_map(|id| lib.find(id))
+  {
+    notes.push(format!("already made again: {} {:?}", l.id, l.name()));
+
+    // That run may have broken off before its last steps.
+    for (code, name) in FIELDS {
+      if !same(&l.get(code), &old(code)) {
+        notes.push(format!(
+          "but its {name} is {}, and was {}",
+          lib.show(code, &l.get(code)),
+          lib.show(code, &old(code))
+        ));
+      }
+    }
+
+    return Ok(vec![]);
+  }
+
+  let mut row: Vec<Node> = ["minm", "aePD", "mida"]
+    .into_iter()
+    .chain(FIXED)
+    .map(|c| leaf(c, old(c)))
+    .collect();
+
+  if [ORDINARY, GENIUS].contains(&old("aePK").first().copied().unwrap_or(0)) {
+    let songs = still_there(mode, lib, &old("mida"))?;
+    row.retain(|n| !matches!(n, Node::Leaf { code, .. } if code == "mida"));
+    row.push(leaf("mida", songs));
+  }
+
+  let mut made = whole(CREATED, 0, &e.title, &[], &row);
+  made.undoes = Some(of);
+
+  let new = List {
+    id: 0,
+    kind: 0,
+    own: true,
+    row: row.clone(),
+  };
+
+  let mut steps = vec![(Op::Create(row), made)];
+
+  if !old("aepd").is_empty() {
+    steps.push(setting(&new, "aepd", old("aepd")));
+  }
+
+  if let Some(folder) = ids(&old("mpco")).first().copied().filter(|f| *f != 0) {
+    match lib.check_folder(folder) {
+      Ok(()) => steps.push(setting(&new, "mpco", old("mpco"))),
+      Err(_) if mode.force => notes.push("its folder is gone, so it goes to the top level".into()),
+      Err(_) => bail!("its folder is no longer there; force makes it at the top level"),
+    }
+  }
+
+  notes.push("this makes a new playlist: it gets another id and an automatic cover".into());
+
+  Ok(steps)
+}
+
+/// What differs between two listings, in words.
+pub fn compare(old: &[Node], new: &[Node]) -> Result<Vec<String>> {
+  let (a, b) = (List::all(old)?, List::all(new)?);
+  let mut out = Vec::new();
+
+  for l in &a {
+    let Some(m) = b.iter().find(|m| m.id == l.id) else {
+      out.push(format!("playlist gone: {} {:?}", l.id, l.name()));
+      continue;
+    };
+
+    for (code, name) in FIELDS.into_iter().chain([(PUBLIC, "visibility")]) {
+      let (x, y) = (l.get(code), m.get(code));
+
+      if !same(&x, &y) {
+        out.push(format!(
+          "playlist {} {:?}: {name}: {} -> {}",
+          l.id,
+          l.name(),
+          body::show(code, &x),
+          body::show(code, &y)
+        ));
+      }
+    }
+  }
+
+  out.extend(
+    b.iter()
+      .filter(|m| !a.iter().any(|l| l.id == m.id))
+      .map(|m| format!("playlist new: {} {:?}", m.id, m.name())),
+  );
+
+  Ok(out)
 }
 
 /// Where a song is, in words: every playlist that lists it, with its places from 1.
@@ -224,17 +1827,31 @@ pub fn places(song: u32, nodes: &[Node]) -> Result<Vec<String>> {
       .filter(|(_, s)| **s == song)
       .map(|(i, _)| (i + 1).to_string())
       .collect();
-
     (!at.is_empty()).then(|| format!("playlist {} {:?} at {}", l.id, l.name(), at.join(", ")))
   });
-
   Ok(found.collect())
+}
+
+/// The names of the playlists that list each song; smart ones are not looked at.
+pub fn holding(nodes: &[Node]) -> Result<std::collections::HashMap<u32, Vec<String>>> {
+  let mut out: std::collections::HashMap<u32, Vec<String>> = Default::default();
+
+  for l in List::all(nodes)? {
+    for song in l
+      .songs()
+      .into_iter()
+      .collect::<std::collections::BTreeSet<_>>()
+    {
+      out.entry(song).or_default().push(format!("{:?}", l.name()));
+    }
+  }
+
+  Ok(out)
 }
 
 /// How the playlists differ from the old ones without this song.
 pub fn changed_without(song: u32, old: &[Node], new: &[Node]) -> Result<Vec<String>> {
   let mut want = List::all(old)?;
-
   for l in want.iter_mut().filter(|l| l.songs().contains(&song)) {
     let left: Vec<u32> = l.songs().into_iter().filter(|s| *s != song).collect();
     l.set("mida", &pack(&left));
@@ -247,7 +1864,136 @@ pub fn changed_without(song: u32, old: &[Node], new: &[Node]) -> Result<Vec<Stri
 mod tests {
   use super::*;
 
-  fn playlist(songs: &[u32]) -> Vec<Node> {
+  // Bodies the Windows app sent, whole.
+  const MADE: &str = "6d656261000000a16d737463000000046b2d5b916d6c696400000004000000006d7573720000000401312ddd6d696b6400000001016d6c636c0000006c6d6c6974000000646d696e6d000000065a5a204f6e65616a4152000000137b202276657273696f6e223a22302e3122207d6d656961000000046b2d5b636165504b00000001016165507300000001086165507200000001006d6964610000000c6d696964000000040ae68832";
+  const FOLDER_MADE: &str = "6d656261000000756d737463000000046b2d5c5f6d6c696400000004000000006d7573720000000401312de56d696b6400000001016d6c636c000000406d6c6974000000386d696e6d000000095a5a20466f6c6465726d656961000000046b2d5c5f6165504b0000000104616550730000000108616550720000000100";
+  const MOVED: &str = "6d656273000000556d737463000000046b2d5c806d6c696400000004000000006d7573720000000401312de66d696b6400000001016d6c636c000000206d6c6974000000186d696964000000040f4242056d70636f000000040f424209";
+  const GONE: &str = "6d656272000000416d737463000000046b2d5cde6d6c696400000004000000006d7573720000000401312dea6d696b6400000001016d6964610000000c6d696964000000040f42420d";
+
+  fn made(
+    name: &str,
+    kind: u8,
+    added: u32,
+    more: Option<Node>,
+    revision: u32,
+    time: u32,
+  ) -> Vec<u8> {
+    creation(name, kind, added, more)
+      .unwrap()
+      .0
+      .encode(revision, time)
+  }
+
+  #[test]
+  fn requests_match_the_recording() {
+    let song = Some(leaf("mida", pack(&[182880306])));
+    assert_eq!(
+      daap::hex(&made(
+        "ZZ One", ORDINARY, 1798134627, song, 20000221, 1798134673
+      )),
+      MADE
+    );
+    assert_eq!(
+      daap::hex(&made(
+        "ZZ Folder",
+        FOLDER,
+        1798134879,
+        None,
+        20000229,
+        1798134879
+      )),
+      FOLDER_MADE
+    );
+    assert_eq!(
+      daap::hex(
+        &Op::Set(256000517, "mpco", 256000521u32.to_be_bytes().into()).encode(20000230, 1798134912)
+      ),
+      MOVED
+    );
+    assert_eq!(
+      daap::hex(&Op::Delete(256000525).encode(20000234, 1798135006)),
+      GONE
+    );
+  }
+
+  #[test]
+  fn genius_is_written_as_apple_does() {
+    // The hash of what the Mac wrote for a real one with this seed.
+    let sha =
+      daap::hex(ring::digest::digest(&ring::digest::SHA256, &genius_data(182882322)).as_ref());
+    assert_eq!(
+      sha,
+      "e63dd5866edf54931351d140b242da9e1bd858f2966e52c567a854873a22b4c9"
+    );
+    let row = vec![
+      leaf("minm", b"G".into()),
+      leaf("aePK", vec![GENIUS]),
+      leaf("mida", pack(&[7, 8])),
+      leaf("aePD", genius_data(7)),
+      leaf(SEED, pack(&[7])),
+    ];
+    let sent = daap::parse(&Op::Create(row).encode(1, 2));
+    let mut rows = Vec::new();
+
+    daap::collect(&sent, "mlit", &mut rows);
+
+    let inside = |code: &str| {
+      rows[0].iter().find_map(|n| match n {
+        Node::Container { code: c, children } if c == code => Some(
+          children
+            .iter()
+            .filter_map(|x| daap::find_u32(std::slice::from_ref(x), "miid"))
+            .collect::<Vec<_>>(),
+        ),
+        _ => None,
+      })
+    };
+
+    assert_eq!(
+      (inside("mida"), inside(SEED)),
+      (Some(vec![7, 8]), Some(vec![7]))
+    );
+  }
+
+  #[test]
+  fn rules_match_the_recording() {
+    let sha = |b: &[u8]| daap::hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref());
+    let rules = |t: &str| title_contains(t).unwrap();
+    assert_eq!(
+      sha(&rules("Test Tone 4")),
+      "d78ef22f7d526592b2618c8b8217bcdd4e1709fdd13a700b74cbbf89e294b100"
+    );
+    assert_eq!(
+      sha(&rules("Test Tone 6")),
+      "b31b939c4a0dc3f46625a258e34cfc9da142dadeca0591b2f58fd3fcd1b9bdc0"
+    );
+
+    let whole = made(
+      "Test Tone 4",
+      SMART,
+      1798134945,
+      Some(leaf("aePD", rules("Test Tone 4"))),
+      20000231,
+      1798134945,
+    );
+    assert_eq!(
+      sha(&whole),
+      "11595be5dbe584eff7ad0da3ae8f2d15a295c95995152808805ffd84e6fa60b1"
+    );
+
+    for text in ["é", "노래 🎵", &"x".repeat(255)] {
+      assert_eq!(rule_text(&rules(text)).as_deref(), Some(text));
+    }
+
+    assert!(title_contains("").is_err() && title_contains(&"x".repeat(256)).is_err());
+
+    let mut other = rules("abc");
+    let at = other.windows(4).position(|w| w == b"SLst").unwrap() + 139;
+    other[at] = 4; // the artist
+    assert_eq!(rule_text(&other), None);
+  }
+
+  fn listing(songs: &[u32]) -> Vec<Node> {
     let number = |code: &str, n: u32| leaf(code, n.to_be_bytes().to_vec());
     let mut entries: Vec<Node> = songs
       .iter()
@@ -257,7 +2003,6 @@ mod tests {
       })
       .collect();
     entries.push(number("mtco", songs.len() as u32));
-
     let entry = Node::Container {
       code: "mlit".into(),
       children: vec![
@@ -278,17 +2023,55 @@ mod tests {
 
   #[test]
   fn a_deleted_song_may_only_leave_its_places() {
-    let before = playlist(&[1, 2, 1]);
-
+    let before = listing(&[1, 2, 1]);
     assert_eq!(places(1, &before).unwrap(), ["playlist 9 \"Mix\" at 1, 3"]);
     assert!(
-      changed_without(1, &before, &playlist(&[2]))
+      changed_without(1, &before, &listing(&[2]))
         .unwrap()
         .is_empty()
     );
+    assert_eq!(changed_without(1, &before, &listing(&[])).unwrap().len(), 1);
+  }
+
+  fn library(songs: &[u32]) -> Library {
+    let titles = [1, 2, 3]
+      .map(|id| (id, format!("song {id}")))
+      .into_iter()
+      .collect();
+    Library {
+      revision: 4,
+      lists: List::all(&listing(songs)).unwrap(),
+      items: vec![],
+      titles,
+    }
+  }
+
+  #[test]
+  fn song_actions_change_the_whole_list() {
+    let sent = |action: Action| {
+      let (op, _) = wanted(&action, &library(&[1, 2]), 0).unwrap();
+      let Op::Set(9, "mida", v) = op else { panic!() };
+      ids(&v)
+    };
+
+    assert_eq!(sent(Action::AddSongs(9, vec![3])), [1, 2, 3]);
     assert_eq!(
-      changed_without(1, &before, &playlist(&[])).unwrap().len(),
-      1
+      sent(Action::MoveSong {
+        playlist: 9,
+        song: 2,
+        place: 1
+      }),
+      [2, 1]
     );
+    assert_eq!(sent(Action::RemoveSongs(9, vec![1])), [2]);
+    assert!(wanted(&Action::AddSongs(9, vec![1]), &library(&[1, 2]), 0).is_err());
+    assert!(wanted(&Action::RemoveSongs(9, vec![1, 2]), &library(&[1, 2]), 0).is_err());
+  }
+
+  #[test]
+  fn publishing_is_marked_as_such() {
+    let lib = library(&[1]);
+    let steps = steps(&Action::Publish(9), &lib, 0).unwrap();
+    assert!(stepped(lib, steps, vec![]).makes_public());
   }
 }
