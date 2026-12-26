@@ -12,7 +12,7 @@ fn main() {
 
     cx.on_window_closed(|cx, _| cx.quit()).detach();
 
-    open_window(WindowOptions::default(), cx, |window, cx| {
+    open_window(window_options(cx), cx, |window, cx| {
       Theme::sync_system_appearance(Some(window), cx);
       window
         .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
@@ -23,6 +23,22 @@ fn main() {
     .detach_and_log_err(cx);
     cx.activate(true);
   });
+}
+
+fn window_options(cx: &App) -> WindowOptions {
+  let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+
+  WindowOptions {
+    window_bounds: Some(WindowBounds::Windowed(bounds)),
+    titlebar: Some(TitlebarOptions {
+      appears_transparent: true,
+      traffic_light_position: Some(point(px(18.), px(19.))),
+      ..Default::default()
+    }),
+    window_min_size: Some(size(px(1040.), px(640.))),
+    app_owns_titlebar_drag: true,
+    ..Default::default()
+  }
 }
 
 fn load_theme(cx: &mut App) {
