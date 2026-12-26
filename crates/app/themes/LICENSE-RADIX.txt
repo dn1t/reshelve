@@ -1,4 +1,4 @@
-The colors in reshelve.json come from Radix Colors 3.0.0 (https://github.com/radix-ui/colors).
+The red, blue and yellow colors in reshelve.json come from Radix Colors 3.0.0 (https://github.com/radix-ui/colors).
 
 MIT License
 
