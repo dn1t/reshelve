@@ -1801,8 +1801,8 @@ pub fn compare(old: &[Node], new: &[Node]) -> Result<Vec<String>> {
           "playlist {} {:?}: {name}: {} -> {}",
           l.id,
           l.name(),
-          body::show(code, &x),
-          body::show(code, &y)
+          show(code, &x).unwrap_or_else(|| body::show(code, &x)),
+          show(code, &y).unwrap_or_else(|| body::show(code, &y))
         ));
       }
     }

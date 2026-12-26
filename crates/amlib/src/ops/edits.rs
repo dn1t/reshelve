@@ -8,6 +8,7 @@ use crate::net::client::{StoreClient, Track, listed};
 use crate::ops::delete;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::ops::link;
+use crate::ops::playlists;
 use crate::ops::upload::album_artist;
 use crate::wire::body::{self, ChangeTracks, Field, Form, TrackEdit};
 use crate::wire::daap::{self, Node};
@@ -911,6 +912,89 @@ pub fn load(dir: &Path, file: &str) -> Result<Vec<Node>> {
   );
 
   Ok(nodes)
+}
+
+/// Every difference between two snapshot folders, songs and playlists, one line each. Offline.
+pub fn compare(old: &Path, new: &Path) -> Result<Vec<String>> {
+  let (a, b) = (load(old, "items.dmap")?, load(new, "items.dmap")?);
+  let (rows, now) = (by_id(&a), by_id(&b));
+  let title = |row: &[Node]| {
+    let text = |code| daap::find_str(row, code).unwrap_or_default();
+    format!("{} — {}", text("minm"), text("asar"))
+  };
+  let mut out = Vec::new();
+
+  for row in listed(&a) {
+    let id = daap::find_u32(row, "miid").unwrap_or(0);
+    let Some(then) = now.get(&id) else {
+      out.push(format!("gone: {id} {}", title(row)));
+      continue;
+    };
+
+    let mut codes: Vec<&str> = Vec::new();
+    for n in row.iter().chain(then.iter()) {
+      if let Node::Leaf { code, .. } = n
+        && !codes.contains(&code.as_str())
+      {
+        codes.push(code);
+      }
+    }
+
+    for code in codes {
+      let (x, y) = (history::now(row, code), history::now(then, code));
+      if x != y && !(same(&x, &y) && body::FIELDS.iter().any(|f| f.code == code)) {
+        out.push(format!(
+          "{id} {}: {}: {} -> {}",
+          title(row),
+          called(code),
+          short(code, &x),
+          short(code, &y)
+        ));
+      }
+    }
+  }
+
+  for row in listed(&b) {
+    let id = daap::find_u32(row, "miid").unwrap_or(0);
+    if !rows.contains_key(&id) {
+      out.push(format!("new: {id} {}", title(row)));
+    }
+  }
+  out.extend(playlists::compare(
+    &load(old, "playlists.dmap")?,
+    &load(new, "playlists.dmap")?,
+  )?);
+
+  Ok(out)
+}
+
+fn called(code: &str) -> String {
+  match body::FIELDS.iter().find(|f| f.code == code) {
+    Some(f) => f.name.into(),
+    _ if code == "aeCT" => "cover".into(),
+    _ if code == "aeCM" => "cloud status".into(),
+    _ => format!("field {code}"),
+  }
+}
+
+/// A value; for the fields we do not know, only its number or size, since some are account data.
+fn short(code: &str, v: &[u8]) -> String {
+  match v.len() {
+    _ if body::FIELDS.iter().any(|f| f.code == code) => body::show(code, v),
+    0 => "(empty)".into(),
+    _ if code == "aeCT" => format!(
+      "{:?}",
+      String::from_utf8_lossy(v)
+        .chars()
+        .take(12)
+        .collect::<String>()
+    ),
+    1..=4 => v
+      .iter()
+      .fold(0u32, |n, b| n << 8 | u32::from(*b))
+      .to_string(),
+    n => format!("<{n} bytes>"),
+  }
 }
 
 #[cfg(test)]
