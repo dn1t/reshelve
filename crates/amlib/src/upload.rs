@@ -2,6 +2,7 @@
 
 use crate::edit::{Field, Stars, Value};
 use crate::error::{Result, fault};
+use crate::library::PlaylistId;
 use crate::media::audio::{Codec, Tags};
 use crate::media::files::{Cover, Found};
 use crate::net::courier::Image;
@@ -201,6 +202,7 @@ pub struct UploadOptions {
   take_over: bool,
   no_match: bool,
   spread_sort_name: bool,
+  playlist: Option<PlaylistId>,
   added: Option<SystemTime>,
   listened: Vec<(Field, Value)>,
 }
@@ -234,6 +236,21 @@ impl UploadOptions {
   pub fn spread_sort_names(mut self) -> Self {
     self.spread_sort_name = true;
     self
+  }
+
+  /// Put the songs into this playlist and not into the library.
+  ///
+  /// It has to be an ordinary one. They live only as long as a playlist has them: see
+  /// [`Planner::take_out_of_library`](crate::Planner::take_out_of_library), which also has what the
+  /// account must be set to. Songs that are there already are left as they are.
+  pub fn only_in_playlist(mut self, playlist: PlaylistId) -> Self {
+    self.playlist = Some(playlist);
+    self
+  }
+
+  /// Whether the songs stay out of the library.
+  pub(crate) fn stays_out(&self) -> bool {
+    self.playlist.is_some()
   }
 
   /// When the songs were added to the library. It cannot be changed later.
@@ -285,6 +302,7 @@ impl UploadOptions {
       only_new: self.only_new,
       take_over: self.take_over,
       no_match: self.no_match,
+      playlist: self.playlist.map(|p| p.0),
       listened: import::encode(&self.listened)?,
     })
   }

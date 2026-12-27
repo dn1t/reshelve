@@ -2,8 +2,8 @@
 
 use amlib::{
   CatalogItem, Client, Cover, Edit, Endpoints, ErrorKind, Field, Headers, Item, Library, Love,
-  NewPlaylist, NumberField, NumberMatch, Pick, PinAction, Progress, Risk, Rule, Signer, SmartRules,
-  SongId, Stage, State, Tap, Undo, Value,
+  NewPlaylist, NumberField, NumberMatch, Pick, PinAction, PlaylistId, Progress, Risk, Rule, Signer,
+  SmartRules, SongId, Stage, State, Tap, Undo, Value,
 };
 use std::collections::HashMap;
 use std::error::Error;
@@ -53,6 +53,10 @@ struct Shelf {
   pins: Vec<(u8, u8)>,
   /// The user's own files, by their SHA-256.
   files: HashMap<String, Vec<u8>>,
+  /// The songs of the one playlist there is, "Mix". Without any, there is no playlist.
+  mix: Vec<u8>,
+  /// What the account does with songs of playlists: 2 keeps them out of the library.
+  playlist_only: u8,
   /// Everything that was asked for, without edits.
   asked: Vec<String>,
   edits: usize,
@@ -69,6 +73,24 @@ impl Shelf {
     fields.retain(|(c, _)| c != code);
     fields.push((code.into(), value.to_vec()));
     self.changed.insert(fields[0].1.clone(), self.revision);
+  }
+
+  /// Take songs out of the library, or put them into it.
+  fn move_songs(&mut self, ids: Vec<(String, Vec<u8>)>, out: bool) -> Vec<u8> {
+    let next = self.revision + 1;
+
+    for (_, id) in ids {
+      let song = self.songs.iter().position(|s| s[0].1 == id).unwrap();
+      assert!(self.mix.contains(&id[3]), "Apple would delete the song");
+      self.set(song, "ajpo", &[out.into()]);
+    }
+
+    self.revision = next;
+    let changed = self.changed.values_mut().filter(|at| **at > next);
+    changed.for_each(|at| *at = next);
+
+    let reply = [number("mstt", 200), number("musr", next)].concat();
+    tlv(if out { "mebp" } else { "ajCE" }, &reply)
   }
 }
 
@@ -113,6 +135,8 @@ impl Apple {
         album: 0,
         pins: Vec::new(),
         files: HashMap::new(),
+        mix: vec![],
+        playlist_only: 2,
         asked: Vec::new(),
         edits: 0,
         others: vec![],
@@ -185,7 +209,11 @@ impl Apple {
     }
 
     if request.contains("/update") {
-      return tlv("mupd", &[ok, number("musr", state.revision)].concat());
+      let setting = tlv("ajFA", &[state.playlist_only]);
+      return tlv(
+        "mupd",
+        &[ok, number("musr", state.revision), setting].concat(),
+      );
     }
 
     let since = asked.split_once("&delta=").map(|(_, n)| n.parse().unwrap());
@@ -234,7 +262,27 @@ impl Apple {
     }
 
     if request.contains("/containers") {
-      return list(vec![], vec![]);
+      if state.mix.is_empty() {
+        return list(vec![], vec![]);
+      }
+
+      let songs = state.mix.iter().map(|id| {
+        let id = number("miid", (*id).into());
+        tlv("mlit", &id)
+      });
+      let songs = [
+        number("mtco", state.mix.len() as u32),
+        tlv("mlcl", &songs.collect::<Vec<_>>().concat()),
+      ];
+      let fields = [
+        number("miid", 100),
+        tlv("minm", b"Mix"),
+        tlv("aePK", &[1]),
+        tlv("ajPE", &[1]),
+        tlv("apso", &songs.concat()),
+      ];
+
+      return list(vec![tlv("mlit", &fields.concat())], vec![]);
     }
 
     if request.contains("/pins") {
@@ -298,6 +346,11 @@ impl Apple {
     if request.contains("/cloud-add") {
       let wanted = elements(&elements(body)[0].1);
       let (_, wanted) = wanted.iter().find(|(code, _)| code == "mida").unwrap();
+
+      if elements(wanted)[0].0 == "miid" {
+        return state.move_songs(elements(wanted), false);
+      }
+
       let id: u64 = String::from_utf8(elements(wanted)[0].1.clone())
         .unwrap()
         .parse()
@@ -357,6 +410,11 @@ impl Apple {
     }
 
     if let Some((_, ids)) = parts.iter().find(|(code, _)| code == "mida") {
+      // 0 would delete them wherever they are.
+      if parts.contains(&("ajDM".into(), vec![0, 0, 0, 1])) {
+        return state.move_songs(elements(ids), true);
+      }
+
       for (_, id) in elements(ids) {
         state.songs.retain(|s| s[0].1 != id);
         state.gone.push((id, next));
@@ -1070,4 +1128,49 @@ async fn a_music_video_comes_and_goes_and_is_not_changed() {
   let after = client.refresh(&library).await.unwrap();
 
   assert_eq!(ids(&after), ids(&before));
+}
+
+#[tokio::test]
+async fn songs_leave_the_library_and_come_back() {
+  let apple = Apple::new(&["One", "Two"]);
+  apple.state.lock().unwrap().mix = vec![11];
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let planner = client.plan(&library);
+  let one = SongId(11);
+  let only = |library: &Library| library.song(one).unwrap().only_in_playlists;
+
+  // Apple deletes a song that no playlist has.
+  let e = planner.take_out_of_library([SongId(12)]).await.unwrap_err();
+  assert_eq!(e.kind(), ErrorKind::Invalid, "{e}");
+
+  apple.state.lock().unwrap().playlist_only = 1;
+  let e = planner.take_out_of_library([one]).await.unwrap_err();
+  assert!(e.to_string().contains("setting in Music"), "{e}");
+  apple.state.lock().unwrap().playlist_only = 2;
+
+  let plan = planner.take_out_of_library([one]).await.unwrap();
+  assert_eq!((plan.changes().len(), plan.notes().len()), (1, 1));
+  let moved = client.apply(plan).await.unwrap();
+  let out = client.refresh(&library).await.unwrap();
+  assert!(only(&out));
+
+  let planner = client.plan(&out);
+  assert!(planner.take_out_of_library([one]).await.unwrap().is_empty());
+  let risky = planner.delete_playlist(PlaylistId(100)).unwrap();
+  assert!(risky.risks().contains(&Risk::LosesSongs));
+
+  let undo = client.undo(moved.run().unwrap()).await.unwrap();
+  let undone = client.apply(undo).await.unwrap();
+  assert!(!only(&client.library().await.unwrap()));
+
+  let again = client.undo(undone.run().unwrap()).await.unwrap();
+  client.apply(again).await.unwrap();
+  let out = client.library().await.unwrap();
+  assert!(only(&out));
+
+  let back = client.plan(&out).put_into_library([one]).unwrap();
+  assert!(back.notes().is_empty());
+  client.apply(back).await.unwrap();
+  assert!(!only(&client.library().await.unwrap()));
 }

@@ -8,6 +8,7 @@ pub mod duplicates;
 pub mod edits;
 pub mod history;
 pub mod import;
+pub mod keep;
 pub mod link;
 pub mod marks;
 pub mod playlists;

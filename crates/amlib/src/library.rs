@@ -107,8 +107,9 @@ pub struct Song {
   /// Whether it is a music video. Those are in the list of songs too, mostly without an album; they
   /// can be added, put into playlists and deleted, and nothing else here can change them.
   pub music_video: bool,
-  /// Whether it was put into a playlist and never into the library. It is gone for good once no
-  /// playlist has it.
+  /// Whether it is in playlists and not in the library, as Apple's apps show it. It is gone for good
+  /// once no ordinary or Genius playlist has it. See
+  /// [`take_out_of_library`](crate::Planner::take_out_of_library).
   pub only_in_playlists: bool,
   pub cover: Cover,
   /// The SHA-256 of its own lyrics. None if it has none, also if Apple has lyrics for it.

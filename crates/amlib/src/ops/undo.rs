@@ -12,6 +12,7 @@ use crate::ops::artwork::{self, OldCover};
 use crate::ops::delete;
 use crate::ops::edits::{self, Left, Listing, Sent};
 use crate::ops::history::{self, Entry, Run, Verdict};
+use crate::ops::keep;
 use crate::ops::link::{self, Linker};
 use crate::ops::marks;
 use crate::ops::playlists;
@@ -28,6 +29,8 @@ pub enum Kind {
   Marks,
   /// Songs, albums and playlists added from Apple Music: `add::undo`.
   Added,
+  /// Songs taken out of the library or put into it: `keep::undo`.
+  Moved,
   /// `playlists::undo`.
   Playlists,
 }
@@ -48,6 +51,8 @@ pub fn kind(id: &str, chosen: &[Entry]) -> Result<Kind> {
     Kind::Marks
   } else if add::wrote(chosen) {
     Kind::Added
+  } else if keep::wrote(chosen) {
+    Kind::Moved
   } else if playlists::wrote(chosen) {
     Kind::Playlists
   } else {

@@ -13,7 +13,9 @@ use crate::net::courier::Courier;
 use crate::ops::artwork;
 use crate::ops::edits::{self, Left, Listing, Sending};
 use crate::ops::history::{self, Change, Entry, Run};
+use crate::ops::keep;
 use crate::ops::link;
+use crate::ops::playlists;
 use crate::ops::upload::{self, Endpoints, Item, Playlist, Progress, Refusal, count};
 use crate::signer::blocking;
 use crate::wire::body::{self, Spec};
@@ -66,6 +68,8 @@ pub struct Options {
   pub take_over: bool,
   /// Tell the server that there is no fingerprint, so that it cannot match by sound.
   pub no_match: bool,
+  /// The playlist that new songs go into instead of the library.
+  pub playlist: Option<u32>,
   pub listened: Listened,
 }
 
@@ -193,7 +197,18 @@ impl Importer<'_> {
       before.len()
     );
 
-    let playlists = Playlist::list(&self.cli.playlists().await?)?;
+    let lists = self.cli.playlists().await?;
+
+    if let Some(list) = o.playlist {
+      keep::check_setting(self.cli.current_state().await?.1)?;
+      playlists::songs_in(&lists, list)?;
+      found
+        .songs
+        .iter_mut()
+        .for_each(|(_, song)| song.tags.only_in_playlist = true);
+    }
+
+    let playlists = Playlist::list(&lists)?;
     log::info!(
       "library has {} track(s) and {} playlist(s) now",
       before.len(),
@@ -350,6 +365,37 @@ impl Importer<'_> {
       self
         .cli
         .warn(format!("listed without audio: {} {}", t.miid, t.title));
+    }
+
+    // Before anything else can fail, also if the upload broke off: a song that is in no playlist and
+    // not in the library may not last.
+    if let Some(list) = o.playlist {
+      let (new, old): (Vec<&Item>, Vec<&Item>) = items
+        .iter()
+        .filter(|i| landed(i, &after.tracks).is_some())
+        .partition(|i| is_new(i) || i.resumed);
+      let new: Vec<u32> = new
+        .into_iter()
+        .filter_map(|i| arrived(i, &after.tracks))
+        .map(|t| t.miid)
+        .collect();
+
+      if !new.is_empty() {
+        let settled = keep::settle(self.cli, &self.sending.history, list, &new).await;
+
+        if let (Err(e), Err(_)) = (&done, &settled) {
+          self.cli.warn(format!("the upload broke off too: {e:#}"));
+        }
+
+        settled?;
+      }
+
+      for i in old {
+        self.cli.warn(format!(
+          "{:?} was there already, so it is left as it is and not put into the playlist",
+          i.song.tags.title
+        ));
+      }
     }
 
     if done.is_err() && after.tracks.iter().any(ours) {

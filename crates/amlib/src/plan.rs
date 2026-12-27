@@ -12,6 +12,7 @@ use crate::ops::delete::{self, Deletion};
 use crate::ops::edits::{self, Left, Sent};
 use crate::ops::history::{self as journal, Entry};
 use crate::ops::import::{self, Importer};
+use crate::ops::keep;
 use crate::ops::link::{self, Goal};
 use crate::ops::marks::{self, PinAction, Shelf};
 use crate::ops::playlists::{self, Action};
@@ -94,6 +95,8 @@ impl Skipped {
   }
 }
 
+const ONLY_THERE: &str = "songs that are only in playlists live only as long as one has them; when the last one lets go of a song, Apple deletes it for good";
+
 /// What a plan does when it is applied.
 pub(crate) enum Work {
   Nothing,
@@ -108,6 +111,7 @@ pub(crate) enum Work {
   Upload(Box<(MusicFiles, UploadOptions)>),
   UndoSongs(undo::Plan),
   UndoAdd(add::Removal),
+  Move(keep::Move),
   ResumeEdit(RunId),
   ResumeLink(RunId),
 }
@@ -119,7 +123,7 @@ impl Work {
     match self {
       Work::Edit(entries) => !edits::names(entries),
       Work::UndoSongs(plan) => plan.merges(),
-      Work::Marks(_) => true,
+      Work::Marks(_) | Work::Move(_) => true,
       // It may be about to put any of them into a playlist.
       Work::Playlists(plan) => {
         plan.merges() && then.songs().iter().all(|s| now.song(s.id).is_some())
@@ -258,6 +262,14 @@ impl Plan {
       .risking(Risk::Public, public)
       .risking(Risk::LosesCover, cover)
       .risking(Risk::LosesSongs, songs)
+  }
+
+  fn moved(library: &Library, songs: keep::Move) -> Self {
+    let note = songs.is_out().then(|| ONLY_THERE.to_string());
+    let out = Self::new(Work::Edit(vec![]), songs.entries());
+    let note = note.filter(|_| !out.is_empty());
+
+    out.filled(Work::Move(songs)).from(library).noting(note)
   }
 
   pub(crate) fn allows(&self, risk: Risk) -> bool {
@@ -556,6 +568,44 @@ impl Planner<'_> {
     )
   }
 
+  /// Take songs out of the library and keep them in their playlists.
+  ///
+  /// From then on such a song lives only as long as an ordinary or Genius playlist has it: when the
+  /// last one lets go of it, Apple deletes it for good, which has [`Risk::LosesSongs`]. Everything
+  /// about it stays and can be edited, only the date added is hidden until it is
+  /// [put back](Self::put_into_library).
+  ///
+  /// Each song has to be an upload or from Apple Music, and in an ordinary playlist. It works for
+  /// accounts that do not add songs of playlists to the library, which is a setting in Music; this
+  /// asks Apple for it.
+  pub async fn take_out_of_library(&self, songs: impl IntoIterator<Item = SongId>) -> Result<Plan> {
+    let songs = self.moving(true, songs)?;
+
+    self
+      .client
+      .task(|shared| async move { keep::check_setting(shared.store.current_state().await?.1) })
+      .await?;
+
+    Ok(Plan::moved(self.library, songs))
+  }
+
+  /// Put songs into the library that are [only in playlists](crate::Song::only_in_playlists). They get the
+  /// date added that they had before.
+  pub fn put_into_library(&self, songs: impl IntoIterator<Item = SongId>) -> Result<Plan> {
+    Ok(Plan::moved(self.library, self.moving(false, songs)?))
+  }
+
+  fn moving(&self, out: bool, songs: impl IntoIterator<Item = SongId>) -> Result<keep::Move> {
+    let songs = ids(songs).into_iter().map(|s| (s, None));
+
+    Ok(keep::plan(
+      &self.library.listing()?,
+      self.library.lists(),
+      out,
+      songs,
+    )?)
+  }
+
   /// Add a song, music video, album or playlist of Apple Music to the library. It needs a
   /// subscription.
   pub async fn add(&self, item: CatalogItem) -> Result<Plan> {
@@ -732,6 +782,7 @@ impl Plan {
     let lossless = files.songs().filter(|s| s.lossless).count();
 
     let notes = [
+      options.stays_out().then(|| ONLY_THERE.to_string()),
       (bare > 0).then(|| format!("{bare} song(s) have an album and no cover")),
       (lossless > 0).then(|| {
         format!("{lossless} lossless song(s) become AAC with the bit rate that Apple asks for")
@@ -770,6 +821,10 @@ impl Plan {
         }
         None => Self::nothing(),
       },
+      undo::Kind::Moved => {
+        let (songs, left) = keep::undo(&listing, library.lists(), id, &entries)?;
+        Self::moved(&library, songs).skipping(left)
+      }
       undo::Kind::Songs => {
         let mut plan = undo::plan(root, &listing, id, &entries, undo.force)?;
         let left = std::mem::take(&mut plan.left);
@@ -851,6 +906,7 @@ impl Plan {
           Work::Playlists(plan) => plan.at(revision),
           Work::Delete(gone) => gone.revision = revision,
           Work::UndoAdd(removal) => removal.revision = revision,
+          Work::Move(songs) => songs.revision = revision,
           _ => {}
         }
       }
@@ -914,6 +970,7 @@ impl Plan {
         return undo::apply(&linker, &listing, plan).await;
       }
       Work::UndoAdd(removal) => add::remove(cli, history, removal).await?,
+      Work::Move(songs) => keep::apply(cli, history, songs).await?,
       Work::ResumeEdit(id) => return edits::resume(cli, &sending, id.as_str()).await,
       Work::ResumeLink(id) => {
         let courier = shared.covers()?;

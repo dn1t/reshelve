@@ -138,7 +138,7 @@ pub enum Action {
   Describe(u32, String),
   /// Add songs at the end.
   AddSongs(u32, Vec<u32>),
-  /// Take songs out. They stay in the library.
+  /// Take songs out. They stay in the library, if they are in it.
   RemoveSongs(u32, Vec<u32>),
   /// Move a song to a place, 1 being the top.
   MoveSong {
@@ -610,13 +610,13 @@ impl Library {
   }
 
   /// The songs that are gone for good once the playlists look like `after`: those that are only in
-  /// playlists, and then in none. Whether a smart or Genius playlist keeps a song is not known, so
-  /// only ordinary ones count.
+  /// playlists, and then in none. Ordinary and Genius playlists keep a song, a smart one does not
+  /// [live].
   fn lost(&self, after: &[List]) -> Vec<u32> {
     let held = |lists: &[List]| -> BTreeSet<u32> {
       lists
         .iter()
-        .filter(|l| l.kind == ORDINARY)
+        .filter(|l| [ORDINARY, GENIUS].contains(&l.kind))
         .flat_map(List::songs)
         .collect()
     };
@@ -1991,6 +1991,38 @@ pub fn places(song: u32, nodes: &[Node]) -> Result<Vec<String>> {
   Ok(found.collect())
 }
 
+/// The songs in the user's own ordinary playlists.
+pub fn held(nodes: &[Node]) -> Result<BTreeSet<u32>> {
+  let lists = List::all(nodes)?;
+  let own = lists.iter().filter(|l| l.own && l.kind == ORDINARY);
+
+  Ok(own.flat_map(List::songs).collect())
+}
+
+/// The songs of a playlist that songs can be put into.
+pub fn songs_in(nodes: &[Node], id: u32) -> Result<Vec<u32>> {
+  let lists = List::all(nodes)?;
+  let list = lists
+    .iter()
+    .find(|l| l.id == id)
+    .ok_or_else(|| fault!(NotFound, "there is no playlist {id}"))?;
+  ensure!(
+    list.own && list.kind == ORDINARY,
+    fault!(
+      Invalid,
+      "{:?} is not an ordinary playlist of yours, so no songs can be put into it",
+      list.name()
+    )
+  );
+
+  Ok(list.songs())
+}
+
+/// How the playlists differ from the old ones.
+pub fn changed(old: &[Node], new: &[Node]) -> Result<Vec<String>> {
+  Ok(differences(&List::all(old)?, &List::all(new)?))
+}
+
 /// How the playlists differ from the old ones without this song.
 pub fn changed_without(song: u32, old: &[Node], new: &[Node]) -> Result<Vec<String>> {
   let mut want = List::all(old)?;
@@ -2249,6 +2281,7 @@ mod tests {
     assert_eq!(loses(Action::RemoveSongs(9, vec![1]), &[]), [1]);
     assert_eq!(loses(Action::Delete(9), &[(SMART, 1), (ORDINARY, 2)]), [1]);
     assert!(loses(Action::Delete(9), &[(ORDINARY, 1)]).is_empty());
+    assert!(loses(Action::Delete(9), &[(GENIUS, 1)]).is_empty());
     assert!(loses(Action::RemoveSongs(9, vec![2]), &[]).is_empty());
     assert!(loses(Action::AddSongs(9, vec![3]), &[]).is_empty());
   }

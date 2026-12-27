@@ -52,6 +52,7 @@ if let Some(run) = outcome.run() {
 | choose the songs of a smart playlist by rules | `SmartRules`, `library.matching`, `matching_on_iphone` |
 | love, dislike and pin | `planner.love`, `planner.pin` |
 | put loves and pins back as they once were | `planner.restore_marks` |
+| keep songs in playlists and out of the library, and put them back | `planner.take_out_of_library`, `put_into_library`, `UploadOptions::only_in_playlist` |
 | add songs, albums, playlists and music videos from Apple Music, delete a song | `planner.add`, `planner.delete_song` |
 | link uploads to an album of the catalog | `planner.link` |
 | upload MP3 and M4A files | `MusicFiles::read`, `client.upload` |

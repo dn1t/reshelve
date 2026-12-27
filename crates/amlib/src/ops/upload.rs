@@ -271,7 +271,8 @@ impl Item {
       ),
     ]
     .into_iter()
-    .filter(|x| !x.1.is_empty());
+    // Outside the library a song shows no date added; it gets it when it is put in.
+    .filter(|x| !x.1.is_empty() && !(x.0 == "date added" && t.only_in_playlist));
     let numbers = numbers
       .into_iter()
       .filter(|x| x.1 > 0)
@@ -689,6 +690,7 @@ impl Item {
 
     d.extend(NOT_SET.iter().map(|k| (k.to_string(), Value::Bool(false))));
     d.insert("compilation".into(), Value::Bool(t.compilation));
+    d.insert("is-playlist-only".into(), Value::Bool(t.only_in_playlist));
     d.extend(t.more.iter().map(|(k, x)| (k.to_string(), s(x))));
 
     if let (true, Some(id)) = (self.resumed, self.cloud_id) {

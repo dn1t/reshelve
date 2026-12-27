@@ -35,6 +35,8 @@ pub struct Tags {
   pub released: String,
   /// The day to give as "date added"; empty for now. No file says this, and it cannot be changed later.
   pub added: String,
+  /// The song stays out of the library, and goes into a playlist.
+  pub only_in_playlist: bool,
 }
 
 /// The day at the start of a date tag such as `2013-11-21T08:00:00Z`; empty for just a year.

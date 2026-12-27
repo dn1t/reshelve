@@ -29,7 +29,7 @@ pub const DEFAULT_BASE: &str = "https://librarydaap.itunes.apple.com/WebObjects/
 /// Cloud statuses (`aeCM`) that come with audio. The others are rejected, error, duplicate and the like.
 const PURCHASED: u64 = 1;
 const MATCHED: u64 = 2;
-const UPLOADED: u64 = 3;
+pub const UPLOADED: u64 = 3;
 pub const SUBSCRIPTION: u64 = 8;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -374,6 +374,12 @@ impl StoreClient {
   /// POST /items shape, but our signer is the Android client, so we match it.)
   /// The number is the revision the client knows; 0 asks for the current one immediately.
   pub async fn current_revision(&self) -> anyhow::Result<u32> {
+    Ok(self.current_state().await?.0)
+  }
+
+  /// The revision, and what the account does with songs that are put into a playlist (`ajFA`), if
+  /// the server says.
+  pub async fn current_state(&self) -> anyhow::Result<(u32, Option<u64>)> {
     let url = format!("{}/update?revision-number=0", self.base);
     // /update-specific headers from the live capture
     let extra = [
@@ -382,11 +388,14 @@ impl StoreClient {
     ];
     let nodes = self.read("revision", &url, &extra).await?;
 
-    daap::find_u32(&nodes, "musr").ok_or_else(|| {
+    let revision = daap::find_u32(&nodes, "musr").ok_or_else(|| {
       let mut tree = String::new();
       daap::dump(&nodes, 0, &mut tree);
       anyhow!("no musr in /update response; body was:\n{tree}")
-    })
+    })?;
+    let setting = daap::find_bytes(&nodes, "ajFA").map(|_| daap::find_u64(&nodes, "ajFA"));
+
+    Ok((revision, setting))
   }
 
   /// Read a whole listing. A large library comes in pages: a reply carrying a token (`mptk`)
