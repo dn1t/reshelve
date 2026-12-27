@@ -56,6 +56,9 @@ pub enum Risk {
   /// A cover is lost: it was not sent from here, so there is no copy to put back. A
   /// [backup](Client::backup) made before has one.
   LosesCover,
+  /// Songs are lost: they are only in this playlist and not in the library, so they go with it. If
+  /// Apple has the only copy of an upload, it is gone. The [notes](Plan::notes) name them.
+  LosesSongs,
 }
 
 impl fmt::Display for Risk {
@@ -67,6 +70,9 @@ impl fmt::Display for Risk {
       Risk::Public => "others will see it, on your Apple Music profile, by link and in search",
       Risk::Permanent => "it cannot be undone",
       Risk::LosesCover => "a cover is lost, because there is no copy of it to put back",
+      Risk::LosesSongs => {
+        "songs are lost for good, because they are in no other playlist and not in the library"
+      }
     })
   }
 }
@@ -240,7 +246,8 @@ impl Plan {
   }
 
   fn playlists(library: &Library, mut plan: playlists::Plan) -> Self {
-    let (public, lost) = (plan.makes_public(), plan.loses_photo);
+    let (public, cover) = (plan.makes_public(), plan.loses_photo);
+    let songs = !plan.loses_songs.is_empty();
     let notes = std::mem::take(&mut plan.notes);
     let out = Self::new(Work::Edit(vec![]), &plan.entries);
 
@@ -249,7 +256,8 @@ impl Plan {
       .from(library)
       .noting(notes)
       .risking(Risk::Public, public)
-      .risking(Risk::LosesCover, lost)
+      .risking(Risk::LosesCover, cover)
+      .risking(Risk::LosesSongs, songs)
   }
 
   pub(crate) fn allows(&self, risk: Risk) -> bool {
@@ -491,7 +499,8 @@ impl Planner<'_> {
     Ok(format!("{fit} of {all} songs fit these rules now{picks}"))
   }
 
-  /// Delete a playlist or an empty folder. Its songs stay in the library. Undoing this makes a new
+  /// Delete a playlist or an empty folder. Its songs stay in the library, but for those that were
+  /// never in it and are in no other playlist: see [`Risk::LosesSongs`]. Undoing this makes a new
   /// playlist with another id.
   pub fn delete_playlist(&self, id: PlaylistId) -> Result<Plan> {
     self.playlists(Action::Delete(id.0))

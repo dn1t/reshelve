@@ -13,7 +13,7 @@
 
 use crate::error::fault;
 use crate::library::{PlaylistId, SongId};
-use crate::net::client::{StoreClient, listed};
+use crate::net::client::{StoreClient, listed, only_in_playlists};
 use crate::net::courier::{Courier, Image};
 use crate::ops::edits::Listing;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
@@ -23,7 +23,7 @@ use crate::smart::SmartRules;
 use crate::wire::body;
 use crate::wire::daap::{self, Node, container, tlv, u8_, u32_};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -555,6 +555,8 @@ struct Library {
   lists: Vec<List>,
   items: Arc<Vec<Node>>,
   titles: BTreeMap<u32, String>,
+  /// The songs that are only in playlists, not in the library.
+  bare: BTreeSet<u32>,
 }
 
 impl Library {
@@ -568,12 +570,18 @@ impl Library {
         ))
       })
       .collect();
+    let bare = listed(&lib.items)
+      .into_iter()
+      .filter(|s| only_in_playlists(s))
+      .filter_map(|s| daap::find_u32(s, "miid"))
+      .collect();
 
     Ok(Library {
       revision: lib.revision,
       lists: List::all(lists)?,
       items: lib.items.clone(),
       titles,
+      bare,
     })
   }
 
@@ -601,31 +609,24 @@ impl Library {
     Ok(l)
   }
 
-  /// A warning about songs that go when the playlist goes.
-  /// A song added to a playlist but never to the library has no "date added", and goes when its last playlist goes [live 2026-12-25].
-  fn songs_only_in(&self, l: &List) -> Option<String> {
-    let bare = |id: u32| {
-      listed(&self.items).iter().any(|s| {
-        daap::find_u32(s, "miid") == Some(id)
-          && daap::find_bytes(s, "asda").is_some_and(|b| b.iter().all(|x| *x == 0))
-      })
-    };
-
-    let held = |id: u32| {
-      self
-        .lists
+  /// The songs that are gone for good once the playlists look like `after`: those that are only in
+  /// playlists, and then in none. Whether a smart or Genius playlist keeps a song is not known, so
+  /// only ordinary ones count.
+  fn lost(&self, after: &[List]) -> Vec<u32> {
+    let held = |lists: &[List]| -> BTreeSet<u32> {
+      lists
         .iter()
-        .any(|x| x.id != l.id && x.kind == ORDINARY && x.songs().contains(&id))
+        .filter(|l| l.kind == ORDINARY)
+        .flat_map(List::songs)
+        .collect()
     };
+    let (then, now) = (held(&self.lists), held(after));
 
-    let lost: Vec<String> = l
-      .songs()
-      .into_iter()
-      .filter(|s| bare(*s) && !held(*s))
-      .map(|s| format!("{s} {:?}", self.titles.get(&s).map_or("?", String::as_str)))
-      .collect();
-
-    (!lost.is_empty()).then(|| format!("{} song(s) are only in this playlist, not in the library, and will go with it; undo cannot bring them back: {}", lost.len(), lost.join(", ")))
+    then
+      .difference(&now)
+      .copied()
+      .filter(|id| self.bare.contains(id))
+      .collect()
   }
 
   fn deletable(&self, id: u32) -> Result<&List> {
@@ -1086,6 +1087,8 @@ pub struct Plan {
   pub notes: Vec<String>,
   /// Whether the present photo goes and there is no copy of it.
   pub loses_photo: bool,
+  /// The songs that go for good, because no other playlist has them and the library neither.
+  pub loses_songs: Vec<u32>,
 }
 
 enum Work {
@@ -1140,7 +1143,28 @@ fn stepped(lib: Library, steps: Vec<(Op, Entry)>, mut notes: Vec<String>) -> Pla
     }
   }
 
-  let (ops, entries) = steps.into_iter().unzip();
+  let (ops, entries): (Vec<Op>, Vec<Entry>) = steps.into_iter().unzip();
+  let (mut lists, mut lost) = (lib.lists.clone(), BTreeSet::new());
+
+  // A song that goes in one step is not there anymore for the next.
+  for op in &ops {
+    lists = op.apply(&lists, 0);
+    lost.extend(lib.lost(&lists));
+  }
+
+  let loses_songs: Vec<u32> = lost.into_iter().collect();
+
+  if !loses_songs.is_empty() {
+    let names: Vec<String> = loses_songs
+      .iter()
+      .map(|s| format!("{s} {:?}", lib.titles.get(s).map_or("?", String::as_str)))
+      .collect();
+    notes.push(format!(
+      "{} song(s) are in no other playlist and not in the library, so they are gone for good, and undo cannot bring them back: {}",
+      names.len(),
+      names.join(", ")
+    ));
+  }
 
   Plan {
     lib,
@@ -1148,6 +1172,7 @@ fn stepped(lib: Library, steps: Vec<(Op, Entry)>, mut notes: Vec<String>) -> Pla
     entries,
     notes,
     loses_photo: false,
+    loses_songs,
   }
 }
 
@@ -1159,15 +1184,13 @@ pub fn prepare(history: &Path, lib: &Listing, lists: &[Node], action: Action) ->
     return photo_plan(history, lib, change);
   }
 
-  let mut notes = Vec::new();
-
   if let Action::Delete(id) = &action {
-    notes.extend(lib.songs_only_in(lib.deletable(*id)?));
+    lib.deletable(*id)?;
   }
 
   let steps = steps(&action, &lib, now()?)?;
 
-  Ok(stepped(lib, steps, notes))
+  Ok(stepped(lib, steps, vec![]))
 }
 
 /// Do the steps one by one, each checked against a new listing. `allow_public` must be set for anything that lets
@@ -1191,6 +1214,7 @@ pub async fn apply(
     mut lib,
     work,
     entries,
+    loses_songs,
     ..
   } = plan;
 
@@ -1207,7 +1231,8 @@ pub async fn apply(
 
   let publishing = matches!(ops[..], [Op::Create(_), Op::Set(_, PUBLIC, _)]);
   let mut run = Run::begin(history, cli, &lib.items).await?;
-  let done = perform(cli, &mut lib, &mut run, ops.into_iter().zip(entries)).await;
+  let steps = ops.into_iter().zip(entries);
+  let done = perform(cli, &mut lib, &mut run, steps, &loses_songs).await;
 
   if publishing {
     done.context("the playlist may have been made without being public")
@@ -1221,6 +1246,7 @@ async fn perform(
   lib: &mut Library,
   run: &mut Run,
   steps: impl ExactSizeIterator<Item = (Op, Entry)>,
+  may_lose: &[u32],
 ) -> Result<()> {
   let mut made = 0;
   let total = steps.len();
@@ -1247,6 +1273,16 @@ async fn perform(
         )
       );
       (lib.lists, lib.revision) = (lists, current);
+
+      // Someone may have taken a song out of the other playlist that would have kept it.
+      let lost = lib.lost(&op.apply(&lib.lists, made));
+      ensure!(
+        lost.iter().all(|s| may_lose.contains(s)),
+        fault!(
+          Changed,
+          "the library was changed elsewhere meanwhile, and now this step would lose songs that are in no other playlist; it was not sent. Read the library again and make a new plan"
+        )
+      );
     }
 
     let at = run.plan(e, lib.revision)?;
@@ -1463,6 +1499,7 @@ fn photo_plan(history: &Path, lib: Library, change: PhotoChange) -> Result<Plan>
     entries,
     notes,
     loses_photo,
+    loses_songs: vec![],
   })
 }
 
@@ -2163,6 +2200,7 @@ mod tests {
       lists: List::all(&listing(songs)).unwrap(),
       items: Arc::default(),
       titles,
+      bare: [1].into(),
     }
   }
 
@@ -2186,6 +2224,33 @@ mod tests {
     assert_eq!(sent(Action::RemoveSongs(9, vec![1])), [2]);
     assert!(wanted(&Action::AddSongs(9, vec![1]), &library(&[1, 2]), 0).is_err());
     assert!(wanted(&Action::RemoveSongs(9, vec![1, 2]), &library(&[1, 2]), 0).is_err());
+  }
+
+  #[test]
+  fn songs_that_are_in_no_other_playlist_are_named() {
+    // Song 1 was never put into the library.
+    let loses = |action: Action, others: &[(u8, u32)]| {
+      let mut lib = library(&[1, 2]);
+
+      for (id, (kind, song)) in (20..).zip(others) {
+        let mut other = lib.lists[0].clone();
+        (other.id, other.kind) = (id, *kind);
+        other.set("mida", &pack(&[*song]));
+        lib.lists.push(other);
+      }
+
+      let steps = steps(&action, &lib, 0).unwrap();
+      let plan = stepped(lib, steps, vec![]);
+      assert_eq!(plan.loses_songs.is_empty(), plan.notes.is_empty());
+      plan.loses_songs
+    };
+
+    assert_eq!(loses(Action::Delete(9), &[]), [1]);
+    assert_eq!(loses(Action::RemoveSongs(9, vec![1]), &[]), [1]);
+    assert_eq!(loses(Action::Delete(9), &[(SMART, 1), (ORDINARY, 2)]), [1]);
+    assert!(loses(Action::Delete(9), &[(ORDINARY, 1)]).is_empty());
+    assert!(loses(Action::RemoveSongs(9, vec![2]), &[]).is_empty());
+    assert!(loses(Action::AddSongs(9, vec![3]), &[]).is_empty());
   }
 
   #[test]

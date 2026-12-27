@@ -2,7 +2,7 @@
 
 use crate::edit::{Field, Love, Rating, Stars, Value};
 use crate::error::{Result, fault};
-use crate::net::client::{StoreClient, Track, is_video, listed};
+use crate::net::client::{StoreClient, Track, is_video, listed, only_in_playlists};
 use crate::ops::edits::{self, Listing};
 use crate::ops::marks::{self, Shelf, Tap};
 use crate::ops::sync::{self, Had, Lists, Stand};
@@ -107,6 +107,9 @@ pub struct Song {
   /// Whether it is a music video. Those are in the list of songs too, mostly without an album; they
   /// can be added, put into playlists and deleted, and nothing else here can change them.
   pub music_video: bool,
+  /// Whether it was put into a playlist and never into the library. It is gone for good once no
+  /// playlist has it.
+  pub only_in_playlists: bool,
   pub cover: Cover,
   /// The SHA-256 of its own lyrics. None if it has none, also if Apple has lyrics for it.
   pub lyrics: Option<String>,
@@ -152,6 +155,7 @@ impl Song {
         _ => Source::Missing,
       },
       music_video: is_video(row),
+      only_in_playlists: only_in_playlists(row),
       cover: match track.artwork_token.is_empty() {
         true => Cover::None,
         false if track.has_custom_artwork() => Cover::Own(track.artwork_token.to_lowercase()),

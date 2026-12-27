@@ -118,6 +118,13 @@ pub fn is_video(row: &[Node]) -> bool {
   daap::find_u64(row, "aeMk") & 0x20 != 0
 }
 
+/// Whether a song was put into a playlist and never into the library. The server lists it like any
+/// other, and drops it for good when its last playlist goes [live].
+pub fn only_in_playlists(row: &[Node]) -> bool {
+  daap::find_u64(row, "ajpo") == 1
+    || daap::find_bytes(row, "asda").is_some_and(|b| b.iter().all(|x| *x == 0))
+}
+
 /// Changing a music video was never tried, so it is not done.
 pub fn no_video(title: &str) -> anyhow::Error {
   fault!(
