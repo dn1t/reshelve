@@ -428,7 +428,7 @@ impl Importer<'_> {
 
         for (name, v) in fields {
           let f = Spec::named(name)?;
-          if !history::same(&history::now(row, f.code), &v) {
+          if !history::same(f.code, &history::now(row, f.code), &v) {
             let change = Change::of(row, f.code, Some(v));
             let changes = edits::with_status(row, f, vec![change]);
             todo.push(Entry::new(f.name, t.miid, &t.title, changes));

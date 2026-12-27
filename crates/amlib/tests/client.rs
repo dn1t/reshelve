@@ -1,8 +1,8 @@
 //! The public API against a small server that behaves like Apple's, as far as edits of songs go.
 
 use amlib::{
-  Client, Edit, Endpoints, ErrorKind, Field, Headers, Library, Progress, Risk, Signer, SongId,
-  Stage, State, Undo, Value,
+  Client, Edit, Endpoints, ErrorKind, Field, Headers, Library, Love, Progress, Risk, Signer,
+  SongId, Stage, State, Undo, Value,
 };
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -160,6 +160,7 @@ impl Apple {
 
     assert!(request.contains("/edit"), "unexpected request: {request}");
     let mut answers = Vec::new();
+    let mut loved = false;
 
     for (code, list) in elements(&elements(body)[0].1) {
       for (_, item) in elements(&list).iter().filter(|_| code == "mlcl") {
@@ -171,8 +172,16 @@ impl Apple {
           .unwrap();
 
         for (code, value) in &fields[1..] {
+          let mut value = value.clone();
+
+          if code == "aels" {
+            loved = true;
+            // Neither loved nor disliked is a 1, whatever was sent.
+            value[0] = value[0].max(1);
+          }
+
           song.retain(|(c, _)| c != code);
-          song.push((code.clone(), value.clone()));
+          song.push((code.clone(), value));
         }
 
         answers.extend(tlv(
@@ -182,7 +191,8 @@ impl Apple {
       }
     }
 
-    state.revision += 1;
+    // As the real server counts an edit of love.
+    state.revision += if loved { 3 } else { 1 };
     state.edits += 1;
     let revision = number("musr", state.revision);
 
@@ -343,6 +353,29 @@ async fn a_run_that_was_stopped_goes_on() {
     years(&client.library().await.unwrap()),
     vec![Value::Number(2009); 3]
   );
+}
+
+#[tokio::test]
+async fn loving_songs_counts_as_more_than_one_change() {
+  let apple = Apple::new(&["One", "Two"]);
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let edit = Edit::new().set(Field::Love, Love::Loved);
+  let plan = client.plan(&library).edit(ids(&library), &edit).unwrap();
+
+  let outcome = client.apply(plan).await.unwrap();
+  let loved = client.library().await.unwrap();
+  assert!(loved.songs().iter().all(|s| s.love == Love::Loved));
+
+  let undo = client.undo(outcome.run().unwrap()).await.unwrap();
+  client.apply(undo).await.unwrap();
+  let back = client.library().await.unwrap();
+  assert!(back.songs().iter().all(|s| s.love == Love::Neither));
+  assert!(library.differences(&back).unwrap().is_empty());
+
+  let none = Edit::new().set(Field::Love, Love::Neither);
+  let plan = client.plan(&back).edit(ids(&back), &none).unwrap();
+  assert!(plan.is_empty());
 }
 
 #[tokio::test]

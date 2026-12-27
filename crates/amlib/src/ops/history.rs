@@ -51,9 +51,11 @@ pub struct Entry {
   pub undoes: Option<String>,
 }
 
-/// Empty text, a number 0 and a field that is not there all mean "not set".
-pub fn same(a: &[u8], b: &[u8]) -> bool {
-  let set = |v: &[u8]| v.iter().any(|b| *b != 0);
+/// Whether two values of the field with this code mean the same. Empty text, a number 0 and a field
+/// that is not there are all "not set". For the love of a song (`aels`) or its album (`ajal`) that
+/// is 1 too, which the server makes of a 0.
+pub fn same(code: &str, a: &[u8], b: &[u8]) -> bool {
+  let set = |v: &[u8]| v.iter().any(|b| *b != 0) && !(["aels", "ajal"].contains(&code) && v == [1]);
   a == b || (!set(a) && !set(b))
 }
 
@@ -111,7 +113,7 @@ impl Entry {
     self
       .changes
       .iter()
-      .any(|c| c.new.as_ref().is_some_and(|n| !same(n, &c.old)))
+      .any(|c| c.new.as_ref().is_some_and(|n| !same(&c.code, n, &c.old)))
   }
 
   /// Put down what the library shows now. Err says what is not as it should be.
@@ -122,7 +124,7 @@ impl Entry {
       let seen = now(row, &c.code);
 
       match &c.new {
-        Some(new) if !same(new, &seen) => {
+        Some(new) if !same(&c.code, new, &seen) => {
           // The first code is the field itself, the second only its sort form.
           let what = if i == 0 {
             self.what.clone()
@@ -137,7 +139,7 @@ impl Entry {
           ));
         }
         None
-          if !same(&c.old, &seen)
+          if !same(&c.code, &c.old, &seen)
             && body::FIELDS
               .iter()
               .any(|f| f.code == c.code && !f.name.starts_with("sort")) =>
@@ -168,13 +170,13 @@ impl Entry {
     for c in &self.changes {
       let seen = now(row, &c.code);
 
-      if same(&seen, &c.old) {
+      if same(&c.code, &seen, &c.old) {
         continue;
       }
 
       // Where a cover was taken off, the server puts one of its own as soon as it finds the album.
       let automatic = c.code == "aeCT" && c.new.as_deref() == Some(b"") && !is_custom(&seen);
-      let ours = automatic || same(&seen, c.expected());
+      let ours = automatic || same(&c.code, &seen, c.expected());
 
       match (&c.new, ours || force) {
         (Some(_), false) => {

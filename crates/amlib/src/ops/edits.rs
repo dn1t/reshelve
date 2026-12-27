@@ -161,7 +161,7 @@ fn from_snapshot(restore: &Restore) -> impl Fn(u32, &[Node]) -> Result<Values> +
             }
           } else if let Some(sort) = f
             .partner
-            .filter(|s| !same(&history::now(old, s), &history::now(now, s)))
+            .filter(|s| !same(s, &history::now(old, s), &history::now(now, s)))
           {
             v.push((sort, history::now(old, sort)));
           }
@@ -555,6 +555,8 @@ async fn send(
     .collect();
   let batches: Vec<&[Vec<usize>]> = songs.chunks(how.batch).collect();
   let mut sent: Vec<usize> = Vec::new();
+  // The server counts a request with a love in it as several changes: 3 each time [live 2026-12-26].
+  let mut loved = false;
   cli.progress(Stage::Editing, 0, songs.len());
 
   for (n, batch) in batches.iter().enumerate() {
@@ -569,7 +571,7 @@ async fn send(
 
     let current = cli.current_revision().await?;
 
-    if run.linking {
+    if run.linking || loved {
       revision = current;
     }
 
@@ -582,6 +584,7 @@ async fn send(
     );
 
     let places: Vec<usize> = batch.iter().flatten().copied().collect();
+    loved = places.iter().any(|i| run.entries[*i].what == "love");
 
     if batches.len() > 1 {
       run.mark(&places, "planned")?;
@@ -603,7 +606,11 @@ async fn send(
     );
 
     let next = daap::find_u32(&reply, "musr").unwrap_or(0);
-    let jumped = !run.linking && next != revision + 1;
+    let jumped = if loved {
+      next <= revision
+    } else {
+      !run.linking && next != revision + 1
+    };
 
     sent.extend(&places);
 
@@ -742,7 +749,7 @@ pub fn pending(lib: &Listing, entries: &[Entry]) -> Result<Pending> {
     let shows = |want: fn(&Change) -> &[u8]| {
       rows
         .get(&e.song)
-        .is_some_and(|row| ours().all(|c| same(&history::now(row, &c.code), want(c))))
+        .is_some_and(|row| ours().all(|c| same(&c.code, &history::now(row, &c.code), want(c))))
     };
 
     if shows(|c| c.new.as_deref().unwrap_or_default()) {
@@ -869,7 +876,9 @@ pub fn compare(a: &[Node], b: &[Node]) -> Vec<String> {
     for code in codes {
       let (x, y) = (history::now(row, code), history::now(then, code));
 
-      if x != y && !(same(&x, &y) && body::FIELDS.iter().any(|f| f.code == code)) {
+      if x != y
+        && !(same(code, &x, &y) && (code == "ajal" || body::FIELDS.iter().any(|f| f.code == code)))
+      {
         out.push(format!(
           "{id} {}: {}: {} -> {}",
           title(row),

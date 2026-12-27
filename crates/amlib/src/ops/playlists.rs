@@ -18,7 +18,7 @@ use crate::net::courier::{Courier, Image};
 use crate::ops::edits::Listing;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::plan::Stage;
-use crate::playlist::{DrawnCover, Playlist, PlaylistKind};
+use crate::playlist::{Color, DrawnCover, Playlist, PlaylistKind};
 use crate::wire::body;
 use crate::wire::daap::{self, Node, container, tlv, u8_, u32_};
 use anyhow::{Context, Result, bail, ensure};
@@ -63,6 +63,18 @@ const TOKEN: &str = "aeCT";
 const PHOTO: &str = "playlist photo";
 /// Asks the server for a cover of its own, as when a playlist is made.
 const AUTOMATIC: &[u8] = br#"{ "version":"0.1" }"#;
+/// The cover that the server gives to a new playlist. It has to be spelled out to take a photo off,
+/// since AUTOMATIC leaves the photo on [live 2026-12-26].
+const FRESH: DrawnCover = DrawnCover {
+  style: 1,
+  colors: [
+    Color(0xFF, 0xFF, 0xFF),
+    Color(0xFF, 0x80, 0x80),
+    Color(0xFF, 0xE6, 0xE6),
+    Color(0xFF, 0x23, 0x3B),
+  ],
+  text: Color(0, 0, 0),
+};
 
 fn all_fields() -> impl Iterator<Item = (&'static str, &'static str)> {
   FIELDS.into_iter().chain(MORE)
@@ -766,6 +778,11 @@ fn drawn(bytes: &[u8]) -> String {
   format!("{}:{}", v["expressionId"], colors.join(","))
 }
 
+/// Whether a recipe draws a cover, and does not only ask the server for one.
+fn has_colors(recipe: &[u8]) -> bool {
+  drawn(recipe).starts_with(|c: char| c.is_ascii_digit())
+}
+
 fn steps(action: &Action, lib: &Library, time: u32) -> Result<Vec<(Op, Entry)>> {
   let mut steps = vec![wanted(action, lib, time)?];
 
@@ -1019,7 +1036,7 @@ fn differences(want: &[List], got: &[List]) -> Vec<String> {
       None => out.push(format!("{:?} is missing", w.name())),
       Some(g) => out.extend(
         all_fields()
-          .filter(|f| f.0 != COVER && !same(&w.get(f.0), &g.get(f.0)))
+          .filter(|f| f.0 != COVER && !same(f.0, &w.get(f.0), &g.get(f.0)))
           .map(|(code, name)| {
             format!(
               "{:?}: {name} is {}, not {}",
@@ -1277,7 +1294,7 @@ struct PhotoChange {
 
 enum Cover {
   Photo(Image),
-  /// A recipe, or AUTOMATIC.
+  /// A recipe.
   Drawn(Vec<u8>),
 }
 
@@ -1312,7 +1329,7 @@ fn photo_change(action: &Action, lib: &Library) -> Result<Option<PhotoChange>> {
         lib.find(*id).is_none() || on_photo(*id),
         fault!(Invalid, "playlist {id} has no photo")
       );
-      (*id, Cover::Drawn(AUTOMATIC.into()))
+      (*id, Cover::Drawn(recipe(&FRESH)?))
     }
     _ => return Ok(None),
   };
@@ -1329,14 +1346,11 @@ fn worded(token: &[u8], recipe: &[u8]) -> String {
   match is_photo(token) {
     true => "a photo".to_string(),
     false
-      if token.is_empty()
-        && !recipe.is_empty()
-        && !drawn(recipe).starts_with(|c: char| c.is_ascii_digit())
-        && recipe != AUTOMATIC =>
+      if token.is_empty() && !recipe.is_empty() && !has_colors(recipe) && recipe != AUTOMATIC =>
     {
       "none".into()
     }
-    false if recipe.is_empty() || recipe == AUTOMATIC => "the server's own".into(),
+    false if !has_colors(recipe) => "the server's own".into(),
     false => drawn(recipe),
   }
 }
@@ -1514,7 +1528,7 @@ async fn photo(
 
     let taken = match &change.new {
       Cover::Photo(_) => is_photo(&token) && token != old_token,
-      Cover::Drawn(r) => !is_photo(&token) && (*r == AUTOMATIC || recipe == *r),
+      Cover::Drawn(r) => !is_photo(&token) && recipe == *r,
     };
 
     if !taken {
@@ -1548,14 +1562,14 @@ fn photo_back(
   of: String,
 ) -> Result<Option<PhotoChange>> {
   let l = lib.editable(e.song)?;
-  let [token, recipe] = &e.changes[..] else {
+  let [token, old_recipe] = &e.changes[..] else {
     bail!(fault!(Storage, "write {of} is damaged"))
   };
 
   let (now, now_recipe) = (l.get(TOKEN), l.get(COVER));
   let ours = token.after.as_ref() == Some(&now);
   let already =
-    now == token.old || (!is_photo(&token.old) && !is_photo(&now) && now_recipe == recipe.old);
+    now == token.old || (!is_photo(&token.old) && !is_photo(&now) && now_recipe == old_recipe.old);
 
   if already {
     return Ok(None);
@@ -1578,10 +1592,12 @@ fn photo_back(
     })?;
     Cover::Photo(Image::load(&file)?.for_playlist())
   } else {
-    Cover::Drawn(if recipe.old.is_empty() {
-      AUTOMATIC.into()
+    // A recipe without colors would leave the photo on, unless the playlist had no cover at all.
+    let none = token.old.is_empty() && !old_recipe.old.is_empty();
+    Cover::Drawn(if none || has_colors(&old_recipe.old) {
+      old_recipe.old.clone()
     } else {
-      recipe.old.clone()
+      recipe(&FRESH)?
     })
   };
 
@@ -1797,7 +1813,7 @@ fn rebuild(
 
     // That run may have broken off before its last steps.
     for (code, name) in FIELDS {
-      if !same(&l.get(code), &old(code)) {
+      if !same(code, &l.get(code), &old(code)) {
         notes.push(format!(
           "but its {name} is {}, and was {}",
           lib.show(code, &l.get(code)),
@@ -1867,7 +1883,7 @@ pub fn compare(old: &[Node], new: &[Node]) -> Result<Vec<String>> {
     for (code, name) in FIELDS.into_iter().chain([(PUBLIC, "visibility")]) {
       let (x, y) = (l.get(code), m.get(code));
 
-      if !same(&x, &y) {
+      if !same(code, &x, &y) {
         out.push(format!(
           "playlist {} {:?}: {name}: {} -> {}",
           l.id,
@@ -1936,6 +1952,15 @@ mod tests {
       .unwrap()
       .0
       .encode(revision, time)
+  }
+
+  #[test]
+  fn only_a_recipe_with_colors_draws_a_cover() {
+    assert!(has_colors(&recipe(&FRESH).unwrap()));
+
+    for asks in [AUTOMATIC, br#"{"version":"0.0"}"#, b""] {
+      assert!(!has_colors(asks));
+    }
   }
 
   #[test]

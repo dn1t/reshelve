@@ -104,7 +104,8 @@ pub struct Song {
   pub cover: Cover,
   /// The song of Apple's catalog behind it.
   pub catalog_song: Option<u64>,
-  /// The album of Apple's catalog it is linked to.
+  /// The album of Apple's catalog it is on. Apple does not list it for an upload that was
+  /// [linked](crate::Planner::link) to one.
   pub catalog_album: Option<u64>,
   /// What Apple knows the album by.
   album_key: String,

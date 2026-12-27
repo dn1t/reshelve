@@ -731,7 +731,7 @@ impl Linker<'_> {
       for code in codes {
         let (a, b) = (history::now(old, code), history::now(new, code));
 
-        if !history::same(&a, &b) && !(bare && COVER_CODES.contains(&code.as_str())) {
+        if !history::same(code, &a, &b) && !(bare && COVER_CODES.contains(&code.as_str())) {
           wrong.push(format!("{song} {}: {code} changed", text(old, "minm")));
         }
       }

@@ -172,7 +172,7 @@ pub enum PlaylistEdit {
   DrawCover(DrawnCover),
   /// Use a picture as its cover, best a square one.
   SetPhoto(Image),
-  /// Take the picture off. Apple draws a cover of its own.
+  /// Take the picture off. The playlist gets the drawn cover that new ones have.
   RemovePhoto,
   /// Replace all rules of a smart playlist with "title contains".
   TitleContains(String),

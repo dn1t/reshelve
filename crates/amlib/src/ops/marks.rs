@@ -399,11 +399,6 @@ fn love_name(v: &[u8]) -> &'static str {
   }
 }
 
-/// 0 and 1 both mean neither.
-fn same_love(a: &[u8], b: &[u8]) -> bool {
-  love_name(a) == love_name(b)
-}
-
 /// A change of love or pins, worked out and not sent.
 pub struct Plan {
   pub entry: Entry,
@@ -426,7 +421,11 @@ pub async fn apply(cli: &StoreClient, history: &Path, items: &[Node], plan: Plan
 /// The love of one thing, unless it is so already.
 fn love_plan(thing: Thing, entry: Entry) -> Option<Plan> {
   let change = &entry.changes[0];
-  let same = same_love(&change.old, change.new.as_deref().unwrap_or_default());
+  let same = same(
+    "aels",
+    &change.old,
+    change.new.as_deref().unwrap_or_default(),
+  );
 
   (!same).then_some(Plan {
     entry,
@@ -506,7 +505,7 @@ async fn send_love(
       .map(|r| own(r, "aels"))
       .unwrap_or_default();
 
-    if same_love(&seen, &new) {
+    if same("aels", &seen, &new) {
       run.entries[at].changes[0].after = Some(seen);
       run.finish(at, "confirmed")?;
       return Ok(());
@@ -735,7 +734,7 @@ pub async fn undo(
   let is = own(row, "aels");
 
   ensure!(
-    same_love(&is, new) || same_love(&is, &change.old) || force,
+    same("aels", &is, new) || same("aels", &is, &change.old) || force,
     fault!(
       Invalid,
       "{:?} is now {}, changed after this write; forcing puts the old value back anyway",
@@ -744,7 +743,7 @@ pub async fn undo(
     )
   );
 
-  let old = if same(&change.old, &[]) {
+  let old = if same("aels", &change.old, &[]) {
     vec![0]
   } else {
     change.old.clone()
