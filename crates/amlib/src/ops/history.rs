@@ -51,6 +51,9 @@ pub struct Entry {
   pub undoes: Option<String>,
 }
 
+/// The state of an entry that was not sent, because someone else changed the same thing first.
+pub const LEFT_ALONE: &str = "left alone, changed elsewhere";
+
 /// Whether two values of the field with this code mean the same. Empty text, a number 0 and a field
 /// that is not there are all "not set". For the love of a song (`aels`) or its album (`ajal`) that
 /// is 1 too, which the server makes of a 0.
@@ -282,7 +285,7 @@ impl Entry {
 }
 
 /// A stored value as a person would read it, whether a song's or a playlist's.
-fn shown(code: &str, bytes: &[u8]) -> String {
+pub fn shown(code: &str, bytes: &[u8]) -> String {
   if code == marks::PINS {
     return marks::show(bytes);
   }

@@ -514,10 +514,39 @@ impl Plan {
   }
 }
 
-/// Send a plan as one run. `items` is the library as it is.
-pub async fn apply(cli: &StoreClient, history: &Path, items: &[Node], plan: Plan) -> Result<()> {
+/// Send a plan as one run. `shelf` is the library as it is, which can be newer than what the plan was
+/// made from: a love that someone else has changed since stays. Changed pins stop everything, as
+/// they are one list. Returns what was left alone.
+pub async fn apply(
+  cli: &StoreClient,
+  history: &Path,
+  shelf: Shelf<'_>,
+  mut plan: Plan,
+) -> Result<Vec<Left>> {
+  let mut left = Vec::new();
+
+  for (thing, entry) in std::mem::take(&mut plan.loves) {
+    let why = match thing.row(shelf.list(thing.kind)) {
+      Some(row) if same("aels", own(row, "aels"), &entry.changes[0].old) => {
+        plan.loves.push((thing, entry));
+        continue;
+      }
+      Some(row) => format!(
+        "someone else has just changed it to {}",
+        love_name(own(row, "aels"))
+      ),
+      None => "it is no longer in the library".into(),
+    };
+    left.push(Left { entry, why });
+  }
+
   let total = plan.entries().count();
-  let mut run = Run::begin(history, cli, items).await?;
+
+  if total == 0 {
+    return Ok(left);
+  }
+
+  let mut run = Run::begin(history, cli, shelf.songs).await?;
 
   if let Some(p) = &plan.pins {
     ensure!(
@@ -554,7 +583,7 @@ pub async fn apply(cli: &StoreClient, history: &Path, items: &[Node], plan: Plan
 
   cli.progress(Stage::Marks, total, total);
 
-  Ok(())
+  Ok(left)
 }
 
 /// Send the love of one thing. Returns its place in the run.

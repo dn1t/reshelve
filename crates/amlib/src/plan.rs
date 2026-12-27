@@ -9,7 +9,7 @@ use crate::net::client::{StoreClient, Track};
 use crate::net::courier::Image;
 use crate::ops::add::{self, CatalogItem};
 use crate::ops::delete::{self, Deletion};
-use crate::ops::edits::{self, Left};
+use crate::ops::edits::{self, Left, Sent};
 use crate::ops::history::{self as journal, Entry};
 use crate::ops::import::{self, Importer};
 use crate::ops::link::{self, Goal};
@@ -79,6 +79,15 @@ pub struct Skipped {
   pub why: String,
 }
 
+impl Skipped {
+  pub(crate) fn read(left: Left) -> Self {
+    Self {
+      change: Change::read(&left.entry),
+      why: left.why,
+    }
+  }
+}
+
 /// What a plan does when it is applied.
 pub(crate) enum Work {
   Nothing,
@@ -95,6 +104,23 @@ pub(crate) enum Work {
   UndoAdd(add::Removal),
   ResumeEdit(RunId),
   ResumeLink(RunId),
+}
+
+impl Work {
+  /// Whether it can be sent to a library that someone else has changed since. Each write then looks
+  /// for itself whether what it changes is still as it was.
+  fn merges(&self, then: &Library, now: &Library) -> bool {
+    match self {
+      Work::Edit(entries) => !edits::names(entries),
+      Work::UndoSongs(plan) => plan.merges(),
+      Work::Marks(_) => true,
+      // It may be about to put any of them into a playlist.
+      Work::Playlists(plan) => {
+        plan.merges() && then.songs().iter().all(|s| now.song(s.id).is_some())
+      }
+      _ => false,
+    }
+  }
 }
 
 impl Plan {
@@ -183,10 +209,7 @@ impl Plan {
   }
 
   fn skipping(mut self, left: impl IntoIterator<Item = Left>) -> Self {
-    self.skipped.extend(left.into_iter().map(|l| Skipped {
-      change: Change::read(&l.entry),
-      why: l.why,
-    }));
+    self.skipped.extend(left.into_iter().map(Skipped::read));
     self
   }
 
@@ -281,6 +304,9 @@ pub struct Outcome {
   pub runs: Vec<RunId>,
   /// How many songs were not sent because of [`Plan::max_requests`].
   pub remaining: usize,
+  /// What was not sent after all, because someone else changed the same thing before its turn came:
+  /// this field of this song, or this love. Their value stays.
+  pub skipped: Vec<Skipped>,
   /// What a person should know now, such as a song that Apple may have matched wrongly.
   pub warnings: Vec<String>,
 }
@@ -782,14 +808,15 @@ impl Plan {
   }
 
   /// Send it. The client has checked that every risk is accepted.
-  pub(crate) async fn send(mut self, shared: &Shared, cli: &StoreClient) -> anyhow::Result<usize> {
+  pub(crate) async fn send(mut self, shared: &Shared, cli: &StoreClient) -> anyhow::Result<Sent> {
     let history = &shared.history;
     let sending = shared.sending(self.max_requests, self.allows(Risk::MayLink));
 
     if let Some(library) = &mut self.library {
       let now = library.refresh(cli).await?;
+      let same = now.says_the_same(library);
       anyhow::ensure!(
-        now.says_the_same(library),
+        same || self.work.merges(library, &now),
         fault!(
           Changed,
           "the library was changed elsewhere since it was read (revision {} -> {}), so nothing was sent. Read it again and make a new plan",
@@ -798,7 +825,7 @@ impl Plan {
         )
       );
 
-      if let Some(revision) = now.revision() {
+      if let Some(revision) = now.revision().filter(|_| same) {
         match &mut self.work {
           Work::Playlists(plan) => plan.at(revision),
           Work::Delete(gone) => gone.revision = revision,
@@ -831,7 +858,13 @@ impl Plan {
       }
       Work::Delete(gone) => delete::delete(cli, history, gone).await?,
       Work::Add { item, title } => add::add(cli, history, &item, &title).await?,
-      Work::Marks(plan) => marks::apply(cli, history, &listing()?.items, plan).await?,
+      Work::Marks(plan) => {
+        let shelf = self.library.as_ref().and_then(Library::shelf);
+        let shelf = shelf.context("this work has a library that was just read")?;
+        let left = marks::apply(cli, history, shelf, plan).await?;
+
+        return Ok(Sent { left, remaining: 0 });
+      }
       Work::Link { goal, files } => {
         let courier = shared.covers()?;
         shared
@@ -857,7 +890,7 @@ impl Plan {
         let listing = listing()?;
         let courier = shared.covers().ok();
         let linker = shared.linker(cli, &sending, courier.as_ref());
-        undo::apply(&linker, &listing, plan).await?
+        return undo::apply(&linker, &listing, plan).await;
       }
       Work::UndoAdd(removal) => add::remove(cli, history, removal).await?,
       Work::ResumeEdit(id) => return edits::resume(cli, &sending, id.as_str()).await,
@@ -870,6 +903,6 @@ impl Plan {
       }
     }
 
-    Ok(0)
+    Ok(Sent::default())
   }
 }

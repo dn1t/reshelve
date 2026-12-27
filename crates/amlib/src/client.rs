@@ -10,7 +10,7 @@ use crate::ops::backup::Backup;
 use crate::ops::edits::Sending;
 use crate::ops::link::Linker;
 use crate::ops::{artwork, backup, import};
-use crate::plan::{Outcome, Plan, Planner, Progress};
+use crate::plan::{Outcome, Plan, Planner, Progress, Skipped};
 use crate::signer::{Signer, Signing};
 use crate::upload::{MusicFiles, UploadOptions};
 use anyhow::Context;
@@ -239,10 +239,19 @@ impl Client {
   /// Send a plan.
   ///
   /// Everything is written to the [`History`] first, sent, and then compared with what the library
-  /// shows afterwards. Nothing is sent if the library was changed since the plan was made
-  /// ([`ErrorKind::Changed`](crate::ErrorKind::Changed)), or if the plan has a
-  /// [`Risk`](crate::Risk) that was not accepted
+  /// shows afterwards. Nothing is sent if the plan has a [`Risk`](crate::Risk) that was not accepted
   /// ([`ErrorKind::Refused`](crate::ErrorKind::Refused)).
+  ///
+  /// If someone else changes the library after the plan was made, even halfway through sending it,
+  /// most plans go on around that:
+  ///
+  /// - A field of a song, or a love, that was changed on both sides keeps the value of the other,
+  ///   and is in [`Outcome::skipped`].
+  /// - Pins, and a playlist, are only changed if nobody else has changed them.
+  /// - Everything else stops, and so do new names of artists and albums, by which Apple links songs.
+  ///
+  /// Then the error is [`ErrorKind::Changed`](crate::ErrorKind::Changed): read the library again and
+  /// make a new plan.
   ///
   /// If it fails later on, [`Error::run`] names the run, for [`undo`](Self::undo) or
   /// [`resume`](Self::resume).
@@ -284,15 +293,16 @@ impl Client {
         let sent = plan.send(&shared, &cli).await;
         let runs = cli.runs();
 
-        let remaining = match (sent, runs.last()) {
-          (Ok(remaining), _) => remaining,
+        let sent = match (sent, runs.last()) {
+          (Ok(sent), _) => sent,
           (Err(e), Some(run)) => return Err(e.context(InRun(run.clone()))),
           (Err(e), None) => return Err(e),
         };
 
         Ok(Outcome {
           runs: runs.iter().map(|r| RunId::known(r)).collect(),
-          remaining,
+          remaining: sent.remaining,
+          skipped: sent.left.into_iter().map(Skipped::read).collect(),
           warnings: cli.warnings(),
         })
       })

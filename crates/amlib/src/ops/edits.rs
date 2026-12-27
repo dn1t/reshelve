@@ -475,18 +475,84 @@ fn track_edit(entries: &[Entry], places: &[usize]) -> TrackEdit {
   }
 }
 
+/// Whether these entries give songs other names. Apple finds albums and links by them, so such a run
+/// stops when someone else changes the library.
+pub fn names(entries: &[Entry]) -> bool {
+  entries
+    .iter()
+    .any(|e| ["album", "albumArtist", "artist"].contains(&e.what.as_str()))
+}
+
+/// Whether an entry can still be sent, given its song as it is now. Err says why not: someone else
+/// has changed what it was to replace.
+fn still_fits(e: &mut Entry, row: Option<&[Node]>) -> std::result::Result<(), String> {
+  let row = row.ok_or("the song is no longer in the library")?;
+  // An edit can also be sent for its own sake, with nothing to change.
+  let mut there = e.changes_something();
+
+  for c in &mut e.changes {
+    let is = history::now(row, &c.code);
+
+    let Some(new) = &c.new else {
+      // Only watched, so as to see what the server does to it.
+      c.old = is;
+      continue;
+    };
+
+    let done = same(&c.code, new, &is);
+    there &= done;
+
+    if !done && !same(&c.code, &c.old, &is) {
+      return Err(format!(
+        "someone else has just changed it to {}",
+        history::shown(&c.code, &is)
+      ));
+    }
+  }
+
+  if there {
+    return Err("someone else has just made the same change".into());
+  }
+
+  Ok(())
+}
+
+/// What came of sending.
+#[derive(Debug, Default)]
+pub struct Sent {
+  /// How many songs were left for later.
+  pub remaining: usize,
+  /// What was not sent, because someone else changed it first.
+  pub left: Vec<Left>,
+}
+
 /// Record field changes, send them, then compare the library with what was sent.
 /// `run` is the run to record it in; without one a new one is begun. `Sending::max_requests` holds
-/// only for a run of its own. Returns how many songs it left for later.
+/// only for a run of its own. `lib` can be newer than the one the entries were made from.
 pub async fn apply(
   cli: &StoreClient,
   how: &Sending,
   lib: &Listing,
-  entries: Vec<Entry>,
+  mut entries: Vec<Entry>,
   run: Option<&mut Run>,
-) -> Result<usize> {
+) -> Result<Sent> {
+  let rows = by_id(&lib.items);
+  let mut left = Vec::new();
+
+  // Linking gives names back that Apple may have changed meanwhile.
+  if !run.as_ref().is_some_and(|r| r.linking) {
+    entries.retain_mut(|e| match still_fits(e, rows.get(&e.song).copied()) {
+      Ok(()) => true,
+      Err(why) => {
+        let entry = e.clone();
+        left.push(Left { entry, why });
+        false
+      }
+    });
+  }
+
   if entries.is_empty() {
-    return Ok(0);
+    return Ok(Sent { remaining: 0, left });
   }
 
   if run.is_none() {
@@ -494,10 +560,7 @@ pub async fn apply(
   }
 
   // New names can make Apple link the songs, or link them to another album. Say so afterwards.
-  let named = entries
-    .iter()
-    .any(|e| ["album", "albumArtist", "artist"].contains(&e.what.as_str()));
-  let watch = run.is_none() && named;
+  let watch = run.is_none() && names(&entries);
   let songs: Vec<u32> = grouped(&entries)
     .iter()
     .map(|g| entries[g[0]].song)
@@ -536,11 +599,17 @@ pub async fn apply(
     link::report(cli, before, &songs, None).await;
   }
 
-  sent
+  let mut sent = sent?;
+  left.append(&mut sent.left);
+
+  Ok(Sent { left, ..sent })
 }
 
-/// Send these entries of the run in batches, and check them all against the library. Returns how
-/// many songs were left for later.
+/// Send these entries of the run in batches, and check them all against the library.
+///
+/// The server takes an edit made for an older revision too, and changes only the fields in it
+/// [live 2026-12-28]. So when someone else changes the library meanwhile, it goes on with every
+/// entry that still finds the value it is to replace, unless there are names among them.
 async fn send(
   cli: &StoreClient,
   how: &Sending,
@@ -548,7 +617,7 @@ async fn send(
   run: &mut Run,
   todo: Vec<usize>,
   mut revision: u32,
-) -> Result<usize> {
+) -> Result<Sent> {
   let picked: Vec<Entry> = todo.iter().map(|i| run.entries[*i].clone()).collect();
   let songs: Vec<Vec<usize>> = grouped(&picked)
     .into_iter()
@@ -558,12 +627,20 @@ async fn send(
   let mut sent: Vec<usize> = Vec::new();
   // The server counts a request with a love in it as several changes: 3 each time [live 2026-12-26].
   let mut loved = false;
+
+  let names = names(&picked);
+  let mut out = Sent::default();
+  let mut gone: HashSet<usize> = HashSet::new();
+  // Whether someone else has changed something since the entries were last looked at.
+  let mut moved = false;
+  let mut first = true;
   cli.progress(Stage::Editing, 0, songs.len());
 
   for (n, batch) in batches.iter().enumerate() {
     if most.is_some_and(|m| n >= m) {
       check(cli, run, &sent).await?;
-      return Ok(songs.len() - n * how.batch);
+      out.remaining = songs.len() - n * how.batch;
+      return Ok(out);
     }
 
     if n > 0 {
@@ -576,15 +653,39 @@ async fn send(
       revision = current;
     }
 
+    moved |= current != revision;
     ensure!(
-      current == revision,
+      !(moved && names),
       fault!(
         Changed,
         "the library was changed elsewhere meanwhile (revision {revision} -> {current}), so nothing more was sent"
       )
     );
 
+    if moved {
+      let rest = batches[n..].iter().copied().flatten().flatten().copied();
+      let rest = rest.filter(|i| !gone.contains(i)).collect();
+      let left = changed_elsewhere(cli, run, rest).await?;
+
+      for (i, left) in left {
+        gone.insert(i);
+        out.left.push(left);
+      }
+
+      (revision, moved) = (current, false);
+    }
+
+    let batch: Vec<Vec<usize>> = batch
+      .iter()
+      .map(|g| g.iter().copied().filter(|i| !gone.contains(i)).collect())
+      .filter(|g: &Vec<usize>| !g.is_empty())
+      .collect();
     let places: Vec<usize> = batch.iter().flatten().copied().collect();
+
+    if places.is_empty() {
+      continue;
+    }
+
     loved = places.iter().any(|i| run.entries[*i].what == "love");
 
     if batches.len() > 1 {
@@ -602,7 +703,7 @@ async fn send(
 
     cli.progress(
       Stage::Editing,
-      (n * how.batch + batch.len()).min(songs.len()),
+      ((n + 1) * how.batch).min(songs.len()),
       songs.len(),
     );
 
@@ -620,11 +721,12 @@ async fn send(
     }
 
     // Look at the first batch before sending the rest.
-    if n == 0 || jumped {
+    if first || jumped {
       check(cli, run, &sent).await?;
       sent.clear();
+      (first, moved) = (false, jumped);
       ensure!(
-        !jumped,
+        !(jumped && names),
         fault!(
           Changed,
           "something else changed the library at the same moment (revision {revision} -> {next}), so it stopped here"
@@ -636,7 +738,33 @@ async fn send(
   }
 
   check(cli, run, &sent).await?;
-  Ok(0)
+  Ok(out)
+}
+
+/// Which of these entries can no longer be sent, by the library as it is now.
+async fn changed_elsewhere(
+  cli: &StoreClient,
+  run: &mut Run,
+  places: Vec<usize>,
+) -> Result<Vec<(usize, Left)>> {
+  log::info!("the library was changed elsewhere; looking again at what is left to send");
+  let items = cli.items().await?;
+  let rows = by_id(&items);
+  let mut left = Vec::new();
+
+  for i in places {
+    let e = &mut run.entries[i];
+
+    if let Err(why) = still_fits(e, rows.get(&e.song).copied()) {
+      let entry = e.clone();
+      left.push((i, Left { entry, why }));
+    }
+  }
+
+  let gone: Vec<usize> = left.iter().map(|(i, _)| *i).collect();
+  run.mark(&gone, history::LEFT_ALONE)?;
+
+  Ok(left)
 }
 
 /// Compare entries that were sent with the library, and write down what it shows.
@@ -774,9 +902,8 @@ pub fn pending(lib: &Listing, entries: &[Entry]) -> Result<Pending> {
   Ok(out)
 }
 
-/// Go on with a run that was stopped or broke off. What was changed since is left alone. Returns how
-/// many songs were left for later.
-pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<usize> {
+/// Go on with a run that was stopped or broke off. What was changed since is left alone.
+pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<Sent> {
   let entries = history::load(&how.history, id)?;
   let lib = Listing::read(cli).await?;
   let Pending { todo, done, .. } = pending(&lib, &entries)?;
@@ -789,7 +916,7 @@ pub async fn resume(cli: &StoreClient, how: &Sending, id: &str) -> Result<usize>
   run.mark(&done, "confirmed")?;
 
   if todo.is_empty() {
-    return Ok(0);
+    return Ok(Sent::default());
   }
 
   send(cli, how, how.max_requests, &mut run, todo, lib.revision).await
@@ -809,7 +936,7 @@ pub fn undo(lib: &Listing, id: &str, chosen: &[Entry], force: bool) -> Result<Un
   let rows = by_id(&lib.items);
   let mut out = Undo::default();
 
-  for e in chosen {
+  for e in chosen.iter().filter(|e| e.state != history::LEFT_ALONE) {
     let mut leave = |why: String| {
       out.left.push(Left {
         entry: e.clone(),

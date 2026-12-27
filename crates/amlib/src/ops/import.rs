@@ -11,7 +11,7 @@ use crate::net::catalog::Catalog;
 use crate::net::client::{StoreClient, Track, listed};
 use crate::net::courier::Courier;
 use crate::ops::artwork;
-use crate::ops::edits::{self, Listing, Sending};
+use crate::ops::edits::{self, Left, Listing, Sending};
 use crate::ops::history::{self, Change, Entry, Run};
 use crate::ops::link;
 use crate::ops::upload::{self, Endpoints, Item, Playlist, Progress, count};
@@ -445,7 +445,7 @@ impl Importer<'_> {
             "covers are on; now the real album artist"
           }
         );
-        edits::apply(self.cli, self.sending, &fresh, todo, Some(&mut run))
+        let sent = edits::apply(self.cli, self.sending, &fresh, todo, Some(&mut run))
           .await
           .with_context(|| {
             if last {
@@ -457,6 +457,13 @@ impl Importer<'_> {
               )
             }
           })?;
+
+        for Left { entry, why } in sent.left {
+          self.cli.warn(format!(
+            "the {} of {:?} was not set: {why}",
+            entry.what, entry.title
+          ));
+        }
       }
     }
 

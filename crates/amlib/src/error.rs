@@ -16,7 +16,8 @@ pub enum ErrorKind {
   NotFound,
   /// The plan has a [`Risk`](crate::Risk) that was not accepted. Nothing was sent.
   Refused,
-  /// The library was changed elsewhere since it was read. Read it again and make a new plan.
+  /// The library was changed elsewhere since it was read, in a way that this plan cannot go on with.
+  /// Read it again and make a new plan.
   Changed,
   /// The signer failed, or signs for another account.
   Signer,

@@ -21,7 +21,7 @@ pub struct Playlist {
   /// The songs, in order. Empty for a smart playlist, whose rules decide them.
   pub songs: Vec<SongId>,
   /// The rules of a smart playlist. None for any other, and for rules that this crate cannot read,
-  /// such as groups of rules or rules about other playlists.
+  /// such as one about other playlists: every Mac knows them by ids of its own, and iPhones ignore it.
   pub rules: Option<SmartRules>,
   /// Whether others can see it.
   pub public: bool,

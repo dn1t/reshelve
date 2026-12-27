@@ -10,7 +10,7 @@ use crate::net::courier::Image;
 use crate::ops::add;
 use crate::ops::artwork::{self, OldCover};
 use crate::ops::delete;
-use crate::ops::edits::{self, Left, Listing};
+use crate::ops::edits::{self, Left, Listing, Sent};
 use crate::ops::history::{self, Entry, Run, Verdict};
 use crate::ops::link::{self, Linker};
 use crate::ops::marks;
@@ -74,6 +74,11 @@ pub struct Plan {
 }
 
 impl Plan {
+  /// Whether it can go on after a change made elsewhere: not with covers, names or links.
+  pub fn merges(&self) -> bool {
+    self.covers.is_empty() && !edits::names(&self.fields)
+  }
+
   /// Every write, covers first, as they are sent.
   pub fn entries(&self) -> Vec<Entry> {
     let covers = self.covers.iter().map(|c| {
@@ -185,7 +190,7 @@ pub fn plan(
 /// Send a plan, recorded as a run of its own. `lib` is what the plan was made from; nothing is sent
 /// if the library has changed since. Covers go before names: Apple looks up the album of a
 /// song that has no cover when its names change.
-pub async fn apply(with: &Linker<'_>, lib: &Listing, plan: Plan) -> Result<()> {
+pub async fn apply(with: &Linker<'_>, lib: &Listing, plan: Plan) -> Result<Sent> {
   let (cli, sending) = (with.cli, with.sending);
   ensure!(
     link::is_link(&sending.history, &plan.run) || sending.allow_link || !plan.may_link(lib),
@@ -207,6 +212,8 @@ pub async fn apply(with: &Linker<'_>, lib: &Listing, plan: Plan) -> Result<()> {
     .filter(|c| matches!(c.old, OldCover::None))
     .map(|c| &c.song)
     .collect();
+
+  let mut sent = Sent::default();
 
   if !fields.is_empty() || !covers.is_empty() {
     let current = cli.current_revision().await?;
@@ -249,13 +256,15 @@ pub async fn apply(with: &Linker<'_>, lib: &Listing, plan: Plan) -> Result<()> {
       };
 
       let lib = again.as_ref().unwrap_or(lib);
-      edits::apply(cli, sending, lib, fields, Some(&mut run)).await?;
+      sent = edits::apply(cli, sending, lib, fields, Some(&mut run)).await?;
     }
 
     artwork::take_off(cli, &bare, &mut run).await?;
   }
 
-  with.mend_run(&id).await
+  with.mend_run(&id).await?;
+
+  Ok(sent)
 }
 
 /// Apple's picture for a catalog album.

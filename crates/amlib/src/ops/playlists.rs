@@ -381,6 +381,22 @@ impl Op {
     )
   }
 
+  /// The playlists that have to be as they were for this to be right: playlist `id` itself, what is
+  /// in it if it is a folder, and the folder that it goes into.
+  fn touches(&self, id: u32, lists: &[List]) -> Vec<(u32, Vec<Vec<u8>>)> {
+    let into = match self {
+      Op::Set(_, "mpco", folder) => ids(folder).first().copied().unwrap_or(0),
+      _ => 0,
+    };
+    let values = |l: &List| all_fields().map(|f| l.get(f.0)).collect();
+
+    lists
+      .iter()
+      .filter(|l| [id, into].contains(&l.id) || (id != 0 && l.folder() == id))
+      .map(|l| (l.id, values(l)))
+      .collect()
+  }
+
   /// The playlists as this leaves them.
   fn apply(&self, lists: &[List], made: u32) -> Vec<List> {
     let mut out = lists.to_vec();
@@ -1078,6 +1094,11 @@ enum Work {
 }
 
 impl Plan {
+  /// Whether it can go on after a change made elsewhere: not with photos.
+  pub fn merges(&self) -> bool {
+    matches!(self.work, Work::Steps(_))
+  }
+
   /// Send it at this revision, where the library has the same content.
   pub fn at(&mut self, revision: u32) {
     self.lib.revision = revision;
@@ -1212,14 +1233,21 @@ async fn perform(
     }
 
     let current = cli.current_revision().await?;
-    ensure!(
-      current == lib.revision,
-      fault!(
-        Changed,
-        "the library was changed elsewhere meanwhile (revision {} -> {current}); this step was not sent. Run it again",
-        lib.revision
-      )
-    );
+
+    if current != lib.revision {
+      // Songs go as a whole list, so an old one would undo what someone else did to this playlist.
+      // A change of anything else does no harm.
+      let lists = List::all(&cli.playlists().await?)?;
+      ensure!(
+        op.touches(e.song, &lists) == op.touches(e.song, &lib.lists),
+        fault!(
+          Changed,
+          "the library was changed elsewhere meanwhile (revision {} -> {current}), this playlist too; this step was not sent. Read the library again and make a new plan",
+          lib.revision
+        )
+      );
+      (lib.lists, lib.revision) = (lists, current);
+    }
 
     let at = run.plan(e, lib.revision)?;
 

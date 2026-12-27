@@ -39,7 +39,8 @@ if let Some(run) = outcome.run() {
    the risks you have to accept first, such as deleting something for good. A `Planner` makes plans,
    from `client.plan(&library)`.
 3. **`client.apply(plan)`** records the change, sends it, reads the library again, and fails if it is
-   not as it should be. If somebody else changed the library in the meantime, nothing is sent.
+   not as it should be. If somebody else changed the same thing in the meantime, theirs stays, and
+   the outcome says so.
 4. **`History`** has every write, with the library as it was before. `client.undo(run)` and
    `client.resume(run)` give you a plan like any other.
 

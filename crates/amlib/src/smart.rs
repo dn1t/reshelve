@@ -3,10 +3,15 @@
 //!
 //! ```text
 //! contentFilter  "SLst" 0 1 0 1 · rules u32 · any 0/1 u32 · 120 zeros · rules            (big-endian)
-//! a rule         field u32 · operation u32 · 44 zeros · length u32 · UTF-16 text, or 68 bytes:
-//!                { value u64, days i64, unit u64 } twice, 20 zeros
+//! a rule         field u32 · operation u32 · 1 for a group · 1 for switched off · 42 zeros · length u32 · data
+//! its data       UTF-16 text, or 68 bytes: { value u64, days i64, unit u64 } twice, 20 zeros
+//!                of a group, whose field is 0: a whole contentFilter
 //! smartInfo      live 1 · rules on · limit on · unit (3 songs) · choice u32 · limit u32 · checked only · turned round · … · 7
 //! ```
+//!
+//! A length is in thousandths of a second. The Mac compares whole seconds, and the iPhone very likely
+//! the thousandths, so "above 240" is written as above 240.999: then both find the same songs. Music
+//! on the Mac writes 240.000, which is read as well (`Style::Mac`).
 //!
 //! The layout is from recordings of Apple's Windows app. The numbers of fields, operations and
 //! choices were tried one by one in Music on the Mac [live 2026-12-28].
@@ -37,6 +42,12 @@ use std::time::{Duration, SystemTime};
 ///   rules.to_string(),
 ///   r#"year is between 1990 and 1999 and artist is not "Nas", up to 25 songs, the most played"#
 /// );
+///
+/// // Groups are rules too.
+/// let old = Rule::Number(NumberField::Year, NumberMatch::Below(1980));
+/// let rules = SmartRules::all([Rule::Any(vec![old, Rule::Loved(true)]), Rule::Compilation(false)]);
+///
+/// assert_eq!(rules.to_string(), "(year is below 1980 or is loved) and is not a compilation");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -61,6 +72,10 @@ pub enum Rule {
   Loved(bool),
   /// Whether the song itself is disliked.
   Disliked(bool),
+  /// A group of rules that all have to fit. Groups can hold groups, up to 5 deep.
+  All(Vec<Rule>),
+  /// A group of rules of which one that fits is enough.
+  Any(Vec<Rule>),
 }
 
 macro_rules! rule_fields {
@@ -118,7 +133,9 @@ rule_fields! {
     BitRate = 0x05, "bit rate";
     Year = 0x07, "year";
     TrackNumber = 0x0b, "track number";
-    /// Its length in whole seconds: a song of 300.2 seconds is not above 300.
+    /// Its length in whole seconds: a song of 300.2 seconds is not above 300. It has no
+    /// [`NumberMatch::IsNot`], which finds other songs on an iPhone than on a Mac; a
+    /// [group](Rule::Any) of below and above does the same.
     Seconds = 0x0d, "length in seconds";
     Plays = 0x16, "plays";
     DiscNumber = 0x18, "disc number";
@@ -207,6 +224,12 @@ const NOW: u64 = 0x2dae_2dae_2dae_2dae;
 
 /// Where the rules begin.
 const HEAD: usize = 136;
+/// Where a rule's data begins.
+const DATA: usize = 56;
+
+/// The field of a group, and how many can be inside each other.
+const GROUP: u32 = 0;
+const DEEPEST: usize = 5;
 
 /// The number of a choice, whether it is turned round, and what it is called.
 const PICKS: [(Pick, u32, bool, &str); 13] = [
@@ -412,9 +435,83 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
   Some(u64::from_be_bytes(*bytes.get(at..)?.first_chunk()?))
 }
 
+/// How lengths are written.
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+  /// So that every device finds the same songs.
+  Agreeing,
+  /// As Music on the Mac does it.
+  Mac,
+}
+
+/// `contentFilter`, also that of a group.
+fn write_filter(rules: &[Rule], any: bool, style: Style) -> Vec<u8> {
+  let mut out = b"SLst\0\x01\0\x01".to_vec();
+  out.extend((rules.len() as u32).to_be_bytes());
+  out.extend(u32::from(any).to_be_bytes());
+  out.resize(HEAD, 0);
+  out.extend(rules.iter().flat_map(|r| r.encode(style)));
+
+  out
+}
+
+/// The rules, and whether one that fits is enough. `depth` is how many groups it is in.
+fn read_filter(filter: &[u8], depth: usize) -> Option<(Vec<Rule>, bool)> {
+  let mut rules = Vec::new();
+  let mut at = HEAD;
+
+  while at < filter.len() {
+    let (field, operation) = (u32_at(filter, at)?, u32_at(filter, at + 4)?);
+    let length = u32_at(filter, at + DATA - 4)? as usize;
+    let data = filter.get(at + DATA..)?.get(..length)?;
+
+    rules.push(if field == GROUP {
+      if depth == DEEPEST {
+        return None;
+      }
+
+      match read_filter(data, depth + 1)? {
+        (rules, true) => Rule::Any(rules),
+        (rules, false) => Rule::All(rules),
+      }
+    } else {
+      Rule::decode(field, operation, data)?
+    });
+    at += DATA + length;
+  }
+
+  Some((rules, u32_at(filter, 12)? == 1))
+}
+
+fn fit(rules: &[Rule], any: bool, song: &Song, now: SystemTime) -> bool {
+  if any {
+    rules.iter().any(|r| r.fits(song, now))
+  } else {
+    rules.iter().all(|r| r.fits(song, now))
+  }
+}
+
+fn show(rules: &[Rule], any: bool) -> String {
+  let rules: Vec<String> = rules.iter().map(Rule::to_string).collect();
+  rules.join(if any { " or " } else { " and " })
+}
+
 impl Rule {
-  fn check(&self) -> Result<()> {
+  /// `depth` is how many groups it is in.
+  fn check(&self, depth: usize) -> Result<()> {
     match self {
+      Rule::All(rules) | Rule::Any(rules) => {
+        ensure!(
+          !rules.is_empty(),
+          fault!(Invalid, "a group of rules needs a rule")
+        );
+        ensure!(
+          depth < DEEPEST,
+          fault!(Invalid, "groups of rules can only be {DEEPEST} deep")
+        );
+
+        return rules.iter().try_for_each(|r| r.check(depth + 1));
+      }
       Rule::Text(field, m) => {
         let length = m.parts().1.encode_utf16().count();
         ensure!(
@@ -442,7 +539,16 @@ impl Rule {
     Ok(())
   }
 
-  fn encode(&self) -> Vec<u8> {
+  /// Whether it finds the same songs on every device.
+  fn agrees(&self) -> bool {
+    match self {
+      Rule::All(rules) | Rule::Any(rules) => rules.iter().all(Rule::agrees),
+      Rule::Number(NumberField::Seconds, NumberMatch::IsNot(_)) => false,
+      _ => true,
+    }
+  }
+
+  fn encode(&self, style: Style) -> Vec<u8> {
     let not = |on: bool| if on { IS } else { IS | NOT };
     let flag = |n: u64| values([n, 0, 1], [n, 0, 1]);
 
@@ -453,10 +559,21 @@ impl Rule {
         (field.code(), operation | TEXT, text)
       }
       Rule::Number(field, m) => {
-        let (operation, a, b) = m.parts();
         let stored = |n: u32| u64::from(n) * u64::from(field.unit());
-        let data = values([stored(a), 0, 1], [stored(b), 0, 1]);
-        (field.code(), operation, data)
+        let agreeing = *field == NumberField::Seconds && style == Style::Agreeing;
+        let rest = if agreeing { 999 } else { 0 };
+
+        let (operation, a, b) = match *m {
+          NumberMatch::Is(n) if agreeing => (BETWEEN, stored(n), stored(n) + rest),
+          NumberMatch::Between(a, b) => (BETWEEN, stored(a), stored(b) + rest),
+          NumberMatch::Above(n) => (ABOVE, stored(n) + rest, stored(n) + rest),
+          _ => {
+            let (operation, a, b) = m.parts();
+            (operation, stored(a), stored(b))
+          }
+        };
+
+        (field.code(), operation, values([a, 0, 1], [b, 0, 1]))
       }
       Rule::Date(field, m) => {
         let (operation, days) = match m {
@@ -470,12 +587,15 @@ impl Rule {
       Rule::Compilation(on) => (COMPILATION, not(*on), flag(1)),
       Rule::Loved(on) => (LOVE, not(*on), flag(Love::Loved.code().into())),
       Rule::Disliked(on) => (LOVE, not(*on), flag(Love::Disliked.code().into())),
+      Rule::All(rules) => (GROUP, IS, write_filter(rules, false, style)),
+      Rule::Any(rules) => (GROUP, IS, write_filter(rules, true, style)),
     };
 
     [
       &field.to_be_bytes()[..],
       &operation.to_be_bytes(),
-      &[0; 44],
+      &[u8::from(field == GROUP)],
+      &[0; 43],
       &(data.len() as u32).to_be_bytes(),
       &data,
     ]
@@ -515,6 +635,11 @@ impl Rule {
 
     if let Some(field) = NumberField::from_code(field) {
       let read = |n: u64| u32::try_from(n / u64::from(field.unit())).ok();
+
+      // How one whole second is written here.
+      if field == NumberField::Seconds && operation == BETWEEN && b.checked_sub(a) == Some(999) {
+        return Some(Rule::Number(field, NumberMatch::Is(read(a)?)));
+      }
 
       return Some(Rule::Number(
         field,
@@ -586,6 +711,8 @@ impl Rule {
       Rule::Compilation(on) => (song.get(Field::Compilation) == Value::Flag(true)) == *on,
       Rule::Loved(on) => (song.love == Love::Loved) == *on,
       Rule::Disliked(on) => (song.love == Love::Disliked) == *on,
+      Rule::All(rules) => fit(rules, false, song, now),
+      Rule::Any(rules) => fit(rules, true, song, now),
     }
   }
 }
@@ -602,6 +729,8 @@ impl fmt::Display for Rule {
       Rule::Compilation(on) => write!(f, "{} a compilation", is(on)),
       Rule::Loved(on) => write!(f, "{} loved", is(on)),
       Rule::Disliked(on) => write!(f, "{} disliked", is(on)),
+      Rule::All(rules) => write!(f, "({})", show(rules, false)),
+      Rule::Any(rules) => write!(f, "({})", show(rules, true)),
     }
   }
 }
@@ -632,14 +761,23 @@ impl SmartRules {
 
   /// Whether a song fits, leaving the limit aside.
   pub(crate) fn fits(&self, song: &Song, now: SystemTime) -> bool {
-    if self.any {
-      self.rules.iter().any(|r| r.fits(song, now))
-    } else {
-      self.rules.iter().all(|r| r.fits(song, now))
-    }
+    fit(&self.rules, self.any, song, now)
   }
 
   pub(crate) fn check(&self) -> Result<()> {
+    self.makes_sense()?;
+    ensure!(
+      self.rules.iter().all(Rule::agrees),
+      fault!(
+        Invalid,
+        "a rule for every length but one finds other songs on an iPhone than on a Mac; use a group of one below and one above"
+      )
+    );
+
+    Ok(())
+  }
+
+  fn makes_sense(&self) -> Result<()> {
     ensure!(
       !self.rules.is_empty(),
       fault!(Invalid, "a smart playlist needs a rule")
@@ -649,19 +787,17 @@ impl SmartRules {
       fault!(Invalid, "a smart playlist of at most 0 songs holds none")
     );
 
-    self.rules.iter().try_for_each(Rule::check)
+    self.rules.iter().try_for_each(|r| r.check(0))
   }
 
   /// `contentFilter` and `smartInfo`.
   pub(crate) fn encode(&self) -> Result<(Vec<u8>, Vec<u8>)> {
     self.check()?;
 
-    let mut filter = b"SLst\0\x01\0\x01".to_vec();
-    filter.extend((self.rules.len() as u32).to_be_bytes());
-    filter.extend(u32::from(self.any).to_be_bytes());
-    filter.resize(HEAD, 0);
-    filter.extend(self.rules.iter().flat_map(Rule::encode));
+    Ok(self.write(Style::Agreeing))
+  }
 
+  fn write(&self, style: Style) -> (Vec<u8>, Vec<u8>) {
     // Without a limit it holds what Apple's app has there: 25 at random.
     let (songs, pick) = self.limit.unwrap_or((25, Pick::Random));
     let (_, choice, turned, _) = PICKS
@@ -676,26 +812,13 @@ impl SmartRules {
     info[13] = (*turned).into();
     info[19] = 7;
 
-    Ok((filter, info))
+    (write_filter(&self.rules, self.any, style), info)
   }
 
-  /// The other way round. `None` for anything that `encode` would not write byte for byte the same,
-  /// such as rules within rules: it must not look as if it were understood.
+  /// The other way round. `None` for anything that `write` would not write byte for byte the same,
+  /// such as a rule that is switched off or names a playlist: it must not look as if it were understood.
   pub(crate) fn decode(filter: &[u8], info: &[u8]) -> Option<Self> {
-    let mut rules = Vec::new();
-    let mut at = HEAD;
-
-    while at < filter.len() {
-      let length = u32_at(filter, at + 52)? as usize;
-      let data = filter.get(at + 56..)?.get(..length)?;
-      rules.push(Rule::decode(
-        u32_at(filter, at)?,
-        u32_at(filter, at + 4)?,
-        data,
-      )?);
-      at += 56 + length;
-    }
-
+    let (rules, any) = read_filter(filter, 0)?;
     let limit = match info.get(2)? {
       1 => {
         let (choice, turned) = (u32_at(info, 4)?, *info.get(13)? == 1);
@@ -705,21 +828,19 @@ impl SmartRules {
       _ => None,
     };
 
-    let found = Self {
-      rules,
-      any: u32_at(filter, 12)? == 1,
-      limit,
+    let found = Self { rules, any, limit };
+    let same = |style| {
+      let (same_filter, same_info) = found.write(style);
+      same_filter == filter && same_info == info
     };
-    let (same_filter, same_info) = found.encode().ok()?;
 
-    (same_filter == filter && same_info == info).then_some(found)
+    (found.makes_sense().is_ok() && (same(Style::Agreeing) || same(Style::Mac))).then_some(found)
   }
 }
 
 impl fmt::Display for SmartRules {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let rules: Vec<String> = self.rules.iter().map(Rule::to_string).collect();
-    f.write_str(&rules.join(if self.any { " or " } else { " and " }))?;
+    f.write_str(&show(&self.rules, self.any))?;
 
     if let Some((songs, pick)) = self.limit {
       let words = PICKS.iter().find(|p| p.0 == pick).map_or("", |p| p.3);
@@ -754,6 +875,9 @@ mod tests {
     out.extend([true, false].map(Rule::Loved));
     out.extend([true, false].map(Rule::Disliked));
 
+    let inner = Rule::All(vec![Rule::Loved(true), Rule::Compilation(false)]);
+    out.push(Rule::Any(vec![inner, Rule::Disliked(true)]));
+
     for field in TextField::ALL {
       out.extend(
         [
@@ -776,6 +900,8 @@ mod tests {
       );
     }
 
+    out.retain(Rule::agrees);
+
     out
   }
 
@@ -790,9 +916,68 @@ mod tests {
       there_and_back(&SmartRules::all([rule]));
     }
 
+    there_and_back(&SmartRules::all([nested(DEEPEST)]));
+
     for (pick, ..) in PICKS {
       there_and_back(&SmartRules::any(many()).limit(5, pick));
     }
+  }
+
+  /// Also as Music on the Mac writes them, so its playlists can be read.
+  #[test]
+  fn lengths_are_the_same_on_every_device() {
+    use NumberMatch::*;
+
+    let numbers = |m: NumberMatch, style| {
+      let bytes = Rule::Number(NumberField::Seconds, m).encode(style);
+      let number = |at| u64_at(&bytes, DATA + at).unwrap();
+      (u32_at(&bytes, 4).unwrap(), number(0), number(24))
+    };
+
+    for (rule, ours, macs) in [
+      (Is(240), (BETWEEN, 240_000, 240_999), (IS, 240_000, 240_000)),
+      (
+        Above(240),
+        (ABOVE, 240_999, 240_999),
+        (ABOVE, 240_000, 240_000),
+      ),
+      (
+        Below(240),
+        (BELOW, 240_000, 240_000),
+        (BELOW, 240_000, 240_000),
+      ),
+      (
+        Between(1, 2),
+        (BETWEEN, 1_000, 2_999),
+        (BETWEEN, 1_000, 2_000),
+      ),
+    ] {
+      assert_eq!(numbers(rule, Style::Agreeing), ours);
+      assert_eq!(numbers(rule, Style::Mac), macs);
+
+      let rules = SmartRules::all([Rule::Number(NumberField::Seconds, rule)]);
+      let (filter, info) = rules.write(Style::Mac);
+      assert_eq!(SmartRules::decode(&filter, &info), Some(rules));
+    }
+
+    let not = SmartRules::all([Rule::Number(NumberField::Seconds, IsNot(240))]);
+    let (filter, info) = not.write(Style::Mac);
+    assert_eq!(SmartRules::decode(&filter, &info).as_ref(), Some(&not));
+    assert!(not.encode().is_err());
+  }
+
+  /// A group is a rule on field 0 with a mark, and a whole filter as its data.
+  #[test]
+  fn layout_of_a_group() {
+    let inner = [Rule::Loved(true), Rule::Compilation(true)];
+    let (alone, _) = SmartRules::any(inner.clone()).encode().unwrap();
+    let (filter, _) = SmartRules::all([Rule::Any(inner.into())]).encode().unwrap();
+    let (head, data) = filter[HEAD..].split_at(DATA);
+
+    assert_eq!(data, alone);
+    assert_eq!(head[..9], [0, 0, 0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(head[9..52], [0; 43]);
+    assert_eq!(head[52..], (alone.len() as u32).to_be_bytes());
   }
 
   #[test]
@@ -807,10 +992,22 @@ mod tests {
 
     assert_eq!(with(HEAD + 3, 0x99), None, "a field nobody knows");
     assert_eq!(with(HEAD + 7, 0x80), None, "an operation nobody knows");
+    assert_eq!(with(HEAD + 3, 0), None, "a group without the mark of one");
+    assert_eq!(
+      with(HEAD + 8, 1),
+      None,
+      "the mark of a group on another rule"
+    );
+    assert_eq!(with(HEAD + 9, 1), None, "a rule that is switched off");
     assert_eq!(with(HEAD + 10, 1), None, "something where nothing is known");
     assert_eq!(with(HEAD + 56 + 7, 50), None, "two and a half stars");
     assert_eq!(with(HEAD + 55, 0xff), None, "cut short");
     assert_eq!(SmartRules::decode(b"", b""), None);
+  }
+
+  /// A rule in this many groups.
+  fn nested(depth: usize) -> Rule {
+    (0..depth).fold(Rule::Loved(true), |rule, _| Rule::Any(vec![rule]))
   }
 
   #[test]
@@ -827,6 +1024,13 @@ mod tests {
       number(NumberField::Stars, Above(6)),
       SmartRules::all([Rule::Date(DateField::Added, DateMatch::InLastDays(0))]),
       number(NumberField::Year, Is(1)).limit(0, Pick::Random),
+      SmartRules::all([Rule::Any(vec![])]),
+      SmartRules::all([Rule::All(vec![Rule::Number(NumberField::Stars, Is(6))])]),
+      SmartRules::all([nested(DEEPEST + 1)]),
+      SmartRules::all([Rule::Any(vec![Rule::Number(
+        NumberField::Seconds,
+        IsNot(1),
+      )])]),
     ] {
       assert!(bad.encode().is_err(), "{bad}");
     }

@@ -135,7 +135,7 @@ impl Run {
     let writes: Vec<Write> = entries.iter().map(|e| Write::read(id, e, undone)).collect();
 
     let reversible = |e: &Entry| e.what != link::LINK;
-    let open = |w: &Write| !w.undone && !matches!(w.state, State::Waiting);
+    let open = |w: &Write| !w.undone && !matches!(w.state, State::Waiting | State::LeftAlone);
     let can_undo = undo::kind(id, entries).is_ok()
       && entries
         .iter()
@@ -148,7 +148,10 @@ impl Run {
       can_undo,
       can_resume: match link::is_link(root, id) {
         true => link::unfinished(root, id, entries),
-        false => edits::resumable(entries) && writes.iter().any(|w| w.state != State::Confirmed),
+        false => {
+          let over = |w: &Write| matches!(w.state, State::Confirmed | State::LeftAlone);
+          edits::resumable(entries) && !writes.iter().all(over)
+        }
       },
       writes,
       damage: None,
@@ -209,6 +212,7 @@ impl Write {
         "planned" => State::Planned,
         "sent" => State::Sent,
         "confirmed" => State::Confirmed,
+        journal::LEFT_ALONE => State::LeftAlone,
         state if state.starts_with("was already there") => State::Confirmed,
         state => State::Failed(state.into()),
       },
@@ -233,6 +237,8 @@ pub enum State {
   Sent,
   /// The library showed it afterwards.
   Confirmed,
+  /// Not sent, because someone else changed the same thing first.
+  LeftAlone,
   /// What went wrong. It may have been applied all the same.
   Failed(String),
 }

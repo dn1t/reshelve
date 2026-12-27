@@ -56,8 +56,20 @@ struct Shelf {
   /// Everything that was asked for, without edits.
   asked: Vec<String>,
   edits: usize,
+  /// What someone else does after so many edits: to which song, and to which field of it.
+  others: Vec<(usize, usize, &'static str, &'static [u8])>,
   /// How long to think about an edit.
   delay: Duration,
+}
+
+impl Shelf {
+  fn set(&mut self, song: usize, code: &str, value: &[u8]) {
+    self.revision += 1;
+    let fields = &mut self.songs[song];
+    fields.retain(|(c, _)| c != code);
+    fields.push((code.into(), value.to_vec()));
+    self.changed.insert(fields[0].1.clone(), self.revision);
+  }
 }
 
 /// Apple, for one test.
@@ -103,6 +115,7 @@ impl Apple {
         files: HashMap::new(),
         asked: Vec::new(),
         edits: 0,
+        others: vec![],
         delay: Duration::ZERO,
       })),
       url: format!("http://{}", listener.local_addr().unwrap()),
@@ -342,6 +355,11 @@ impl Apple {
     state.edits += 1;
     let revision = number("musr", state.revision);
 
+    let edits = state.edits;
+    for (_, song, code, value) in state.others.clone().iter().filter(|o| o.0 == edits) {
+      state.set(*song, code, value);
+    }
+
     tlv("mebp", &[ok, revision, tlv("mlcl", &answers)].concat())
   }
 
@@ -369,14 +387,7 @@ impl Apple {
 
   /// Set a field of a song as another device would.
   fn set(&self, song: usize, code: &str, value: &[u8]) {
-    let mut state = self.state.lock().unwrap();
-    state.revision += 1;
-    let revision = state.revision;
-    let fields = &mut state.songs[song];
-    fields.retain(|(c, _)| c != code);
-    fields.push((code.into(), value.to_vec()));
-    let id = fields[0].1.clone();
-    state.changed.insert(id, revision);
+    self.state.lock().unwrap().set(song, code, value);
   }
 
   fn delete(&self, song: usize) {
@@ -474,14 +485,104 @@ async fn an_edit_is_planned_sent_and_taken_back() {
 }
 
 #[tokio::test]
+async fn an_edit_goes_on_around_what_others_change() {
+  let apple = Apple::new(&["One", "Two", "Three", "Four"]);
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let edit = Edit::new()
+    .set(Field::Genre, "Rap")
+    .set(Field::Year, "2009");
+  let plan = client.plan(&library).edit(ids(&library), &edit).unwrap();
+
+  // Before the first request, and between the second and the third.
+  apple.set(0, "asgn", b"Theirs");
+  apple.set(1, "ascm", b"theirs");
+  apple.state.lock().unwrap().others = vec![(2, 2, "asgn", b"Rock"), (2, 3, "ascm", b"theirs")];
+
+  let outcome = client.apply(plan).await.unwrap();
+  let skipped: Vec<_> = outcome.skipped.iter().collect();
+  assert_eq!(skipped.len(), 2, "{skipped:?}");
+  assert_eq!(
+    (&*skipped[0].change.title, &*skipped[0].change.what),
+    ("One", "genre")
+  );
+  assert_eq!(
+    (&*skipped[1].change.title, &*skipped[1].change.what),
+    ("Three", "genre")
+  );
+  assert_eq!(
+    skipped[1].why,
+    r#"someone else has just changed it to "Rock""#
+  );
+
+  let now = client.library().await.unwrap();
+  let genres = |library: &Library| -> Vec<String> {
+    library.songs().iter().map(|s| s.genre.clone()).collect()
+  };
+  assert_eq!(genres(&now), ["Theirs", "Rap", "Rock", "Rap"]);
+  assert_eq!(years(&now), vec![Value::Number(2009); 4]);
+
+  // The one that was found out before the run is no part of it.
+  let run = outcome.run().unwrap();
+  let record = client.history().run(run).unwrap();
+  assert_eq!(record.writes.len(), 7);
+  assert_eq!(record.writes[3].state, State::LeftAlone);
+  assert!(record.can_undo() && !record.can_resume());
+
+  let undo = client.undo(run).await.unwrap();
+  assert_eq!((undo.changes().len(), undo.skipped().len()), (6, 0));
+  client.apply(undo).await.unwrap();
+  let back = client.library().await.unwrap();
+  assert_eq!(genres(&back), ["Theirs", "", "Rock", ""]);
+}
+
+#[tokio::test]
+async fn a_love_goes_on_around_what_others_change() {
+  let apple = Apple::new(&["One", "Two"]);
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let love = |song: usize| {
+    let item = Item::Song(library.songs()[song].id);
+    client.plan(&library).love(item, Love::Loved).unwrap()
+  };
+  let (one, two) = (love(0), love(1));
+  apple.set(0, "aels", &[3]);
+
+  let outcome = client.apply(one).await.unwrap();
+  assert_eq!((outcome.skipped.len(), outcome.runs.len()), (1, 0));
+  let outcome = client.apply(two).await.unwrap();
+  assert_eq!((outcome.skipped.len(), outcome.runs.len()), (0, 1));
+
+  let now = client.library().await.unwrap();
+  let loves: Vec<Love> = now.songs().iter().map(|s| s.love).collect();
+  assert_eq!(loves, [Love::Disliked, Love::Loved]);
+}
+
+#[tokio::test]
+async fn new_names_stop_when_others_change_something() {
+  let apple = Apple::new(&["One", "Two"]);
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let edit = Edit::new().set(Field::Artist, "Me");
+  let plan = client.plan(&library).edit(ids(&library), &edit).unwrap();
+  apple.state.lock().unwrap().others = vec![(1, 1, "ascm", b"theirs")];
+
+  let e = client.apply(plan.accept(Risk::MayLink)).await.unwrap_err();
+
+  assert_eq!((e.kind(), apple.edits()), (ErrorKind::Changed, 1));
+  assert!(client.history().run(e.run().unwrap()).unwrap().can_resume());
+}
+
+#[tokio::test]
 async fn a_plan_for_an_older_library_is_not_sent() {
   let apple = Apple::new(&["One"]);
   let client = apple.client();
   let library = client.library().await.unwrap();
-  let edit = Edit::new().set(Field::Genre, "Rap");
-  let plan = client.plan(&library).edit(ids(&library), &edit).unwrap();
+  let id = library.songs()[0].id;
+  let plan = client.plan(&library).delete_song(id).unwrap();
+  let plan = plan.accept(Risk::Permanent);
 
-  apple.set(0, "asar", b"Someone else");
+  apple.set(0, "ascm", b"theirs");
   let e = client.apply(plan).await.unwrap_err();
 
   assert_eq!(e.kind(), ErrorKind::Changed);
