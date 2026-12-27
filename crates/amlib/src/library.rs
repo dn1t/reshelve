@@ -8,7 +8,7 @@ use crate::ops::marks::{self, Shelf, Tap};
 use crate::ops::sync::{self, Had, Lists, Stand};
 use crate::ops::{backup, duplicates, playlists};
 use crate::playlist::Playlist;
-use crate::smart::SmartRules;
+use crate::smart::{On, SmartRules};
 use crate::wire::body::{self, COMPUTED};
 use crate::wire::daap::{self, Node};
 use anyhow::ensure;
@@ -438,12 +438,24 @@ impl Library {
   /// The songs that fit the rules of a smart playlist, worked out here from what this library says.
   ///
   /// It looks at the rules only: if there is a [limit](SmartRules::limit), each device picks some of
-  /// these songs by itself.
+  /// these songs by itself. This is what Music on a Mac finds; an iPhone can differ, see
+  /// [`matching_on_iphone`](Self::matching_on_iphone).
   pub fn matching(&self, rules: &SmartRules) -> Result<Vec<&Song>> {
-    rules.check()?;
-    let now = SystemTime::now();
+    self.fitting(rules, On::Mac)
+  }
 
-    Ok(self.songs().iter().filter(|s| rules.fits(s, now)).collect())
+  /// The same as an iPhone does it. It takes a missing disc number for 1, and no rule about the
+  /// composer fits a song without one, not even a negative rule. Everything else that was compared
+  /// came out the same.
+  pub fn matching_on_iphone(&self, rules: &SmartRules) -> Result<Vec<&Song>> {
+    self.fitting(rules, On::IPhone)
+  }
+
+  fn fitting(&self, rules: &SmartRules, on: On) -> Result<Vec<&Song>> {
+    rules.check()?;
+    let (now, songs) = (SystemTime::now(), self.songs().iter());
+
+    Ok(songs.filter(|s| rules.fits(s, now, on)).collect())
   }
 
   /// Whether something is loved or disliked. None if it is not in the library, or if this one was

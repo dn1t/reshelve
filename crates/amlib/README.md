@@ -49,7 +49,7 @@ if let Some(run) = outcome.run() {
 | edit fields of one song or thousands | `planner.edit` |
 | set, remove or restore covers | `planner.set_cover`, `remove_cover`, `restore_cover` |
 | make, change and delete playlists | `planner.create_playlist`, `edit_playlist`, `delete_playlist` |
-| choose the songs of a smart playlist by rules | `SmartRules`, `library.matching` |
+| choose the songs of a smart playlist by rules | `SmartRules`, `library.matching`, `matching_on_iphone` |
 | love, dislike and pin | `planner.love`, `planner.pin` |
 | put loves and pins back as they once were | `planner.restore_marks` |
 | add songs, albums, playlists and music videos from Apple Music, delete a song | `planner.add`, `planner.delete_song` |

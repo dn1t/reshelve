@@ -496,7 +496,18 @@ impl Planner<'_> {
       format!(", and each device picks up to {n} of them by itself")
     });
 
-    Ok(format!("{fit} of {all} songs fit these rules now{picks}"))
+    let phone = match self.library.matching_on_iphone(rules)?.len() {
+      n if n == fit => String::new(),
+      n => {
+        format!(
+          "; an iPhone finds {n}, as it reads an empty composer or disc number in another way"
+        )
+      }
+    };
+
+    Ok(format!(
+      "{fit} of {all} songs fit these rules now{picks}{phone}"
+    ))
   }
 
   /// Delete a playlist or an empty folder. Its songs stay in the library, but for those that were

@@ -138,6 +138,7 @@ rule_fields! {
     /// [group](Rule::Any) of below and above does the same.
     Seconds = 0x0d, "length in seconds";
     Plays = 0x16, "plays";
+    /// For a song without one, an iPhone takes it to be 1, and the Mac 0.
     DiscNumber = 0x18, "disc number";
     /// Whole stars, from 0 to 5.
     Stars = 0x19, "stars";
@@ -156,8 +157,8 @@ rule_fields! {
 /// What a text has to be like. Upper and lower case are the same.
 ///
 /// A song without this text is one that `IsNot`, `ContainsNot`, `StartsNotWith` and `EndsNotWith`
-/// fit: that is how Music on the Mac has it, and [`Library::matching`](crate::Library::matching). An
-/// iPhone leaves such a song out, as seen with a composer.
+/// fit. Only for the composer an iPhone sees that in another way, and leaves such a song out; see
+/// [`Library::matching_on_iphone`](crate::Library::matching_on_iphone).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextMatch {
   Is(String),
@@ -487,11 +488,18 @@ fn read_filter(filter: &[u8], depth: usize) -> Option<(Vec<Rule>, bool)> {
   Some((rules, u32_at(filter, 12)? == 1))
 }
 
-fn fit(rules: &[Rule], any: bool, song: &Song, now: SystemTime) -> bool {
+/// Where a smart playlist is looked at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum On {
+  Mac,
+  IPhone,
+}
+
+fn fit(rules: &[Rule], any: bool, song: &Song, now: SystemTime, on: On) -> bool {
   if any {
-    rules.iter().any(|r| r.fits(song, now))
+    rules.iter().any(|r| r.fits(song, now, on))
   } else {
-    rules.iter().all(|r| r.fits(song, now))
+    rules.iter().all(|r| r.fits(song, now, on))
   }
 }
 
@@ -661,7 +669,7 @@ impl Rule {
     }
   }
 
-  fn fits(&self, song: &Song, now: SystemTime) -> bool {
+  fn fits(&self, song: &Song, now: SystemTime, on: On) -> bool {
     let number = |field| match song.get(field) {
       Value::Number(n) => n,
       _ => 0,
@@ -672,6 +680,8 @@ impl Rule {
     };
 
     match self {
+      // An iPhone finds nothing by the composer of a song that has none.
+      Rule::Text(TextField::Composer, _) if on == On::IPhone && song.composer.is_empty() => false,
       Rule::Text(field, m) => {
         let other = |field| song.get(field).to_string();
 
@@ -697,6 +707,8 @@ impl Rule {
           NumberField::TrackNumber => song.track.0,
           NumberField::Seconds => song.duration.as_secs() as u32,
           NumberField::Plays => song.plays,
+          // An iPhone takes a missing number for disc 1.
+          NumberField::DiscNumber if on == On::IPhone => song.disc.0.max(1),
           NumberField::DiscNumber => song.disc.0,
           NumberField::Bpm => number(Field::Bpm),
           NumberField::Skips => number(Field::Skips),
@@ -715,8 +727,8 @@ impl Rule {
       Rule::Compilation(on) => (song.get(Field::Compilation) == Value::Flag(true)) == *on,
       Rule::Loved(on) => (song.love == Love::Loved) == *on,
       Rule::Disliked(on) => (song.love == Love::Disliked) == *on,
-      Rule::All(rules) => fit(rules, false, song, now),
-      Rule::Any(rules) => fit(rules, true, song, now),
+      Rule::All(rules) => fit(rules, false, song, now, on),
+      Rule::Any(rules) => fit(rules, true, song, now, on),
     }
   }
 }
@@ -764,8 +776,8 @@ impl SmartRules {
   }
 
   /// Whether a song fits, leaving the limit aside.
-  pub(crate) fn fits(&self, song: &Song, now: SystemTime) -> bool {
-    fit(&self.rules, self.any, song, now)
+  pub(crate) fn fits(&self, song: &Song, now: SystemTime, on: On) -> bool {
+    fit(&self.rules, self.any, song, now, on)
   }
 
   pub(crate) fn check(&self) -> Result<()> {
@@ -1075,7 +1087,10 @@ mod tests {
     let now = body::time(9_000_100);
     let hits = |rule: Rule| -> Vec<u32> {
       let rules = SmartRules::all([rule]);
-      let songs = library.songs().iter().filter(|s| rules.fits(s, now));
+      let songs = library
+        .songs()
+        .iter()
+        .filter(|s| rules.fits(s, now, On::Mac));
       songs.map(|s| s.id).map(|SongId(id)| id).collect()
     };
     let number = |field, m| hits(Rule::Number(field, m));
@@ -1106,9 +1121,23 @@ mod tests {
     ];
     let count = |rules: SmartRules| {
       let songs = library.songs().iter();
-      songs.filter(|s| rules.fits(s, now)).count()
+      songs.filter(|s| rules.fits(s, now, On::Mac)).count()
     };
     assert_eq!(count(SmartRules::all(two.clone())), 0);
     assert_eq!(count(SmartRules::any(two)), 2);
+
+    // Neither song has a composer, a disc number or a comment.
+    let phone = |rule: Rule| {
+      let (rules, songs) = (SmartRules::all([rule]), library.songs().iter());
+      songs.filter(|s| rules.fits(s, now, On::IPhone)).count()
+    };
+    let composer = text(TextField::Composer, TextMatch::ContainsNot, "x");
+
+    assert_eq!(count(SmartRules::all([composer.clone()])), 2);
+    assert_eq!(phone(composer.clone()), 0);
+    assert_eq!(phone(Rule::Any(vec![composer, Rule::Loved(true)])), 1);
+    assert_eq!(phone(Rule::Number(NumberField::DiscNumber, IsNot(1))), 0);
+    assert_eq!(phone(Rule::Number(NumberField::DiscNumber, IsNot(3))), 2);
+    assert_eq!(phone(text(TextField::Comment, TextMatch::IsNot, "x")), 2);
   }
 }
