@@ -21,6 +21,8 @@ pub struct CatalogSong {
   pub duration: u64,
   /// "explicit", "cleaned" or "notExplicit".
   pub rating: String,
+  /// Music videos have ids of the same sort.
+  pub video: bool,
 }
 
 pub struct CatalogAlbum {
@@ -152,6 +154,7 @@ impl Catalog {
       album: text("collectionName"),
       duration: song["trackTimeMillis"].as_u64().unwrap_or(0),
       rating: text("trackExplicitness"),
+      video: song["kind"].as_str() == Some("music-video"),
     })
   }
 
@@ -215,24 +218,26 @@ impl Catalog {
     Ok(results.iter().map(CatalogAlbum::read).collect())
   }
 
-  /// The address of the full-size artwork of a catalog album.
-  pub async fn artwork(&self, album_id: u64) -> Result<Url> {
-    let json = self.lookup(album_id).await?;
-    let album = json["results"]
+  /// The address of the full-size artwork of a catalog album or music video.
+  pub async fn artwork(&self, id: u64) -> Result<Url> {
+    let json = self.lookup(id).await?;
+    let found = json["results"]
       .as_array()
       .and_then(|r| {
-        r.iter()
-          .find(|r| r["collectionId"].as_u64() == Some(album_id))
+        r.iter().find(|r| {
+          r["collectionId"].as_u64() == Some(id)
+            || r["kind"].as_str() == Some("music-video") && r["trackId"].as_u64() == Some(id)
+        })
       })
       .ok_or_else(|| {
         fault!(
           NotFound,
-          "album {album_id} is not in the {:?} catalog",
+          "album {id} is not in the {:?} catalog",
           self.country
         )
       })?;
 
-    let thumb = album["artworkUrl100"]
+    let thumb = found["artworkUrl100"]
       .as_str()
       .ok_or_else(|| fault!(NotFound, "album has no artwork"))?;
     let (stem, _) = thumb
@@ -284,6 +289,7 @@ mod tests {
       album: album.into(),
       duration,
       rating: "explicit".into(),
+      video: false,
     }
   }
 

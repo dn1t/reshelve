@@ -11,7 +11,7 @@
 use crate::edit::Love;
 use crate::error::fault;
 use crate::library::{Item, PlaylistId, SongId};
-use crate::net::client::{List, StoreClient};
+use crate::net::client::{List, StoreClient, is_video, no_video};
 use crate::ops::edits::Left;
 use crate::ops::history::{Change, Entry, Run, same};
 use crate::ops::playlists::now;
@@ -734,6 +734,8 @@ async fn send_pins(cli: &StoreClient, run: &mut Run, change: Pins) -> Result<()>
 /// Work out what loving, disliking or neither would change.
 pub fn plan_love(shelf: Shelf<'_>, item: Item, love: Love) -> Result<Plan> {
   let t = find(shelf, item)?;
+  ensure!(!is_video(t.row), no_video(&t.name));
+
   let mut plan = Plan::default();
   plan.love(
     t.thing.clone(),
@@ -817,6 +819,8 @@ pub fn shown(shelf: Shelf<'_>) -> Vec<crate::Pin> {
 /// Work out what pinning, unpinning or moving a pin would change.
 pub fn plan_pin(shelf: Shelf<'_>, item: Item, action: PinAction) -> Result<Plan> {
   let t = find(shelf, item)?;
+  ensure!(!is_video(t.row), no_video(&t.name));
+
   let (old, most) = shelf.pins()?;
   let want = arrange(&old, most, &t.thing, &t.name, action)?;
   let entry = Entry::new(&format!("{PINS}: {}", action.name()), t.id, &t.name, vec![]);
@@ -861,6 +865,7 @@ pub fn restore(shelf: Shelf<'_>, then: Shelf<'_>) -> Result<Plan> {
       let entry = |is: &[u8]| love_entry(&thing, id, &title(row, kind), is, &[was.code()]);
 
       match now.get(key) {
+        Some(is) if is_video(is) => {}
         Some(is) if !is_folder(is, kind) => plan.love(thing.clone(), entry(own(is, "aels"))),
         None if was != Love::Neither => {
           plan.leave(entry(&[]), "it is no longer in the library");

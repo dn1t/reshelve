@@ -345,11 +345,12 @@ impl Client {
     History::open(&self.shared.history)
   }
 
-  /// Apple's cover for an album of its catalog, such as [`Song::catalog_album`](crate::Song).
-  pub async fn catalog_cover(&self, album: u64) -> Result<Image> {
+  /// Apple's cover for an album of its catalog, such as [`Song::catalog_album`](crate::Song), or
+  /// the picture for a music video, by its [`Song::catalog_song`](crate::Song).
+  pub async fn catalog_cover(&self, id: u64) -> Result<Image> {
     self
       .task(move |shared| async move {
-        let url = shared.catalog.artwork(album).await?;
+        let url = shared.catalog.artwork(id).await?;
 
         Image::read(shared.catalog.download(url).await?)
       })
@@ -364,7 +365,10 @@ impl Client {
     self
       .task(move |shared| async move {
         let tracks = Track::list(library.items());
-        let track = artwork::pick(&tracks, &[song.0])?[0];
+        let track = tracks
+          .iter()
+          .find(|t| t.miid == song.0)
+          .ok_or_else(|| fault!(NotFound, "song {song} is not in this library"))?;
 
         Ok(import::check_match(&shared.catalog, track).await)
       })

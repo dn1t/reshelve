@@ -1,9 +1,9 @@
 //! The public API against a small server that behaves like Apple's, as far as it is needed here.
 
 use amlib::{
-  Client, Cover, Edit, Endpoints, ErrorKind, Field, Headers, Item, Library, Love, NewPlaylist,
-  NumberField, NumberMatch, Pick, PinAction, Progress, Risk, Rule, Signer, SmartRules, SongId,
-  Stage, State, Tap, Undo, Value,
+  CatalogItem, Client, Cover, Edit, Endpoints, ErrorKind, Field, Headers, Item, Library, Love,
+  NewPlaylist, NumberField, NumberMatch, Pick, PinAction, Progress, Risk, Rule, Signer, SmartRules,
+  SongId, Stage, State, Tap, Undo, Value,
 };
 use std::collections::HashMap;
 use std::error::Error;
@@ -158,8 +158,11 @@ impl Apple {
 
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    let own_file = first.starts_with("GET /blob/");
-    assert_eq!(signed, !own_file, "only Apple gets a signature: {first}");
+    let public = first.starts_with("GET /blob/") || first.starts_with("GET /lookup?");
+    assert_eq!(
+      signed, !public,
+      "only the library gets a signature: {first}"
+    );
 
     let reply = self.reply(&first, &body);
     let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", reply.len());
@@ -279,6 +282,47 @@ impl Apple {
       return state.files[file.trim_end_matches("?SECRET")].clone();
     }
 
+    // The catalog has a music video 700 and a song 701.
+    if let Some(ask) = asked.strip_prefix("/lookup?id=") {
+      let kind = if ask.starts_with("700") {
+        "music-video"
+      } else {
+        "song"
+      };
+      let id = &ask[..3];
+
+      return format!(r#"{{"results":[{{"kind":"{kind}","trackId":{id},"trackName":"Clip"}}]}}"#)
+        .into();
+    }
+
+    if request.contains("/cloud-add") {
+      let wanted = elements(&elements(body)[0].1);
+      let (_, wanted) = wanted.iter().find(|(code, _)| code == "mida").unwrap();
+      let id: u64 = String::from_utf8(elements(wanted)[0].1.clone())
+        .unwrap()
+        .parse()
+        .unwrap();
+
+      state.revision += 1;
+      let (new, revision) = (900u32.to_be_bytes().to_vec(), state.revision);
+      state.changed.insert(new.clone(), revision);
+      state.songs.push(vec![
+        ("miid".into(), new),
+        ("minm".into(), b"Clip".to_vec()),
+        ("asar".into(), b"A".to_vec()),
+        ("arid".into(), b"r.1".to_vec()),
+        ("ajAi".into(), b"l.z-900".to_vec()),
+        ("aeCM".into(), vec![8]),
+        ("ajsa".into(), id.to_be_bytes().to_vec()),
+        (
+          "aeMk".into(),
+          if id == 700 { 32u32 } else { 1 }.to_be_bytes().to_vec(),
+        ),
+      ]);
+
+      return tlv("ajCA", &[ok, number("musr", revision)].concat());
+    }
+
     assert!(request.contains("/edit"), "unexpected request: {request}");
     let mut answers = Vec::new();
     let mut loved = false;
@@ -366,6 +410,7 @@ impl Apple {
   fn client(&self) -> Client {
     let mut endpoints = Endpoints::default();
     endpoints.library = self.url.clone();
+    endpoints.catalog = self.url.clone();
 
     Client::builder(Stamp)
       .history(&self.history)
@@ -980,4 +1025,49 @@ async fn a_smart_playlist_says_what_fits() {
   let bad = SmartRules::all([year(9, 5)]);
   let e = library.matching(&bad).unwrap_err();
   assert_eq!(e.kind(), ErrorKind::Invalid);
+}
+
+#[tokio::test]
+async fn a_music_video_comes_and_goes_and_is_not_changed() {
+  let apple = Apple::new(&["Clip"]);
+  let client = apple.client();
+  let before = client.library().await.unwrap();
+
+  for wrong in [CatalogItem::Song(700), CatalogItem::MusicVideo(701)] {
+    let e = client.plan(&before).add(wrong).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Invalid, "{e}");
+  }
+
+  let plan = client
+    .plan(&before)
+    .add(CatalogItem::MusicVideo(700))
+    .await
+    .unwrap();
+  let added = client.apply(plan).await.unwrap();
+  let library = client.refresh(&before).await.unwrap();
+  let video = library.songs().iter().find(|s| s.music_video).unwrap();
+
+  assert_eq!((library.songs().len(), video.catalog_song), (2, Some(700)));
+  assert!(library.duplicates().is_empty());
+
+  let planner = client.plan(&library);
+  let year = Edit::new().set(Field::Year, 1999);
+  let song = Item::Song(video.id);
+
+  for refused in [
+    planner.edit(ids(&library), &year),
+    planner.remove_cover([video.id]),
+    planner.love(song, Love::Loved),
+    planner.pin(song, PinAction::Pin(None)),
+  ] {
+    let e = refused.unwrap_err();
+    assert!(e.to_string().contains("is a music video"), "{e}");
+  }
+  assert_eq!(apple.edits(), 0);
+
+  let undo = client.undo(added.run().unwrap()).await.unwrap();
+  client.apply(undo).await.unwrap();
+  let after = client.refresh(&library).await.unwrap();
+
+  assert_eq!(ids(&after), ids(&before));
 }

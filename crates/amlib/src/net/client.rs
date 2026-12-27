@@ -56,6 +56,7 @@ pub struct Track {
   pub has_audio: bool,
   /// Length in milliseconds.
   pub duration: u32,
+  pub video: bool,
   /// Set when Apple plays a catalog song instead of a file of ours (`aeCM` = matched).
   pub matched: Option<Match>,
   /// The song's stars and the album's, each with who gave them. Only to tell whether they changed.
@@ -85,6 +86,7 @@ impl Track {
         PURCHASED | MATCHED | UPLOADED | SUBSCRIPTION
       ),
       duration: daap::find_u32(it, "astm").unwrap_or(0),
+      video: is_video(it),
       matched: (daap::find_u64(it, "aeCM") == MATCHED).then(|| Match {
         song: daap::find_u64(it, "ajsa"),
         rating: daap::find_u64(it, "ascr"),
@@ -109,6 +111,19 @@ impl Track {
   pub fn has_custom_artwork(&self) -> bool {
     self.artwork_token.len() == 64 && self.artwork_token.bytes().all(|b| b.is_ascii_hexdigit())
   }
+}
+
+/// Whether an entry of the song list is a music video: bit 5 of its media kind [live].
+pub fn is_video(row: &[Node]) -> bool {
+  daap::find_u64(row, "aeMk") & 0x20 != 0
+}
+
+/// Changing a music video was never tried, so it is not done.
+pub fn no_video(title: &str) -> anyhow::Error {
+  fault!(
+    Invalid,
+    "{title:?} is a music video, which can only be added, put into playlists and deleted"
+  )
 }
 
 /// The entries of a listing, each as its list of fields.

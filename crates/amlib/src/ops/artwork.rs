@@ -5,7 +5,7 @@
 
 use crate::error::fault;
 use crate::net::catalog::Catalog;
-use crate::net::client::{StoreClient, Track};
+use crate::net::client::{StoreClient, Track, no_video};
 use crate::net::courier::{Courier, Image};
 use crate::ops::edits::{Listing, Sending};
 use crate::ops::history::{self, Change, Entry, Run};
@@ -145,10 +145,13 @@ pub fn pick<'a>(tracks: &'a [Track], songs: &[u32]) -> Result<Vec<&'a Track>> {
   songs
     .iter()
     .map(|id| {
-      tracks
+      let track = tracks
         .iter()
         .find(|t| t.miid == *id)
-        .ok_or_else(|| fault!(NotFound, "track {id} is not in this library"))
+        .ok_or_else(|| fault!(NotFound, "track {id} is not in this library"))?;
+      ensure!(!track.video, no_video(&track.title));
+
+      Ok(track)
     })
     .collect()
 }

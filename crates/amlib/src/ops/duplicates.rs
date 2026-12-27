@@ -1,7 +1,7 @@
 //! Likely duplicates in a listing of songs. A report and nothing more.
 
 use crate::library::{Duplicates, Likeness, SongId};
-use crate::net::client::listed;
+use crate::net::client::{is_video, listed};
 use crate::wire::daap::{self, Node};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -304,9 +304,13 @@ fn judge(all: &[Song], mut songs: Vec<usize>) -> Group {
   }
 }
 
-/// Look through a listing of songs.
+/// Look through a listing of songs. A music video is no copy of its song.
 pub fn report(items: &[Node]) -> Vec<Duplicates> {
-  let all: Vec<Song> = listed(items).into_iter().map(Song::read).collect();
+  let all: Vec<Song> = listed(items)
+    .into_iter()
+    .filter(|r| !is_video(r))
+    .map(Song::read)
+    .collect();
 
   groups(&all)
     .into_iter()

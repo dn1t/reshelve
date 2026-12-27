@@ -536,7 +536,8 @@ impl Planner<'_> {
     )
   }
 
-  /// Add a song, album or playlist of Apple Music to the library. It needs a subscription.
+  /// Add a song, music video, album or playlist of Apple Music to the library. It needs a
+  /// subscription.
   pub async fn add(&self, item: CatalogItem) -> Result<Plan> {
     add::check(&item)?;
     self.library.listing()?;

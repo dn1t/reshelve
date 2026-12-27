@@ -2,7 +2,7 @@
 
 use crate::edit::{Field, Love, Rating, Stars, Value};
 use crate::error::{Result, fault};
-use crate::net::client::{StoreClient, Track, listed};
+use crate::net::client::{StoreClient, Track, is_video, listed};
 use crate::ops::edits::{self, Listing};
 use crate::ops::marks::{self, Shelf, Tap};
 use crate::ops::sync::{self, Had, Lists, Stand};
@@ -72,7 +72,7 @@ pub enum Cover {
   /// One of its own, by the SHA-256 of the picture; see [`History::cover`](crate::History::cover).
   Own(String),
   /// Apple's, for the album the song is linked to; see
-  /// [`Client::catalog_cover`](crate::Client::catalog_cover).
+  /// [`Client::catalog_cover`](crate::Client::catalog_cover). For a music video, its own picture.
   Apple,
 }
 
@@ -104,6 +104,9 @@ pub struct Song {
   pub bit_rate: u32,
   pub added: Option<SystemTime>,
   pub source: Source,
+  /// Whether it is a music video. Those are in the list of songs too, mostly without an album; they
+  /// can be added, put into playlists and deleted, and nothing else here can change them.
+  pub music_video: bool,
   pub cover: Cover,
   /// The SHA-256 of its own lyrics. None if it has none, also if Apple has lyrics for it.
   pub lyrics: Option<String>,
@@ -148,6 +151,7 @@ impl Song {
         8 => Source::AppleMusic,
         _ => Source::Missing,
       },
+      music_video: is_video(row),
       cover: match track.artwork_token.is_empty() {
         true => Cover::None,
         false if track.has_custom_artwork() => Cover::Own(track.artwork_token.to_lowercase()),

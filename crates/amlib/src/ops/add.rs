@@ -1,4 +1,4 @@
-//! Adding songs, albums and playlists of the Apple Music catalog to the library, as the apps' "Add to Library" does,
+//! Adding songs, music videos, albums and playlists of the Apple Music catalog to the library, as the apps' "Add to Library" does,
 //! and taking such an addition back. Only under the account's own subscription; Apple decides what it may have.
 //!
 //! ```text
@@ -31,6 +31,8 @@ const REMOVED: &str = "taken out again";
 pub enum CatalogItem {
   /// One song.
   Song(u64),
+  /// One music video.
+  MusicVideo(u64),
   /// A whole album.
   Album(u64),
   /// A playlist, by an id like `pl.f4d106fed2bd41149aaacabb233eb5eb`.
@@ -40,7 +42,9 @@ pub enum CatalogItem {
 impl CatalogItem {
   fn request(&self, revision: u32, time: u32) -> Vec<u8> {
     let (kind, key) = match self {
-      CatalogItem::Song(id) | CatalogItem::Album(id) => (2, tlv("ajCI", id.to_string().as_bytes())),
+      CatalogItem::Song(id) | CatalogItem::MusicVideo(id) | CatalogItem::Album(id) => {
+        (2, tlv("ajCI", id.to_string().as_bytes()))
+      }
       CatalogItem::Playlist(id) => (1, tlv("ajPG", id.as_bytes())),
     };
 
@@ -147,7 +151,7 @@ fn new_ids(before: &Rows, now: &Rows) -> Vec<u32> {
 /// An id that can be one.
 pub fn check(want: &CatalogItem) -> Result<()> {
   let sound = match want {
-    CatalogItem::Song(id) | CatalogItem::Album(id) => *id > 0,
+    CatalogItem::Song(id) | CatalogItem::MusicVideo(id) | CatalogItem::Album(id) => *id > 0,
     CatalogItem::Playlist(id) => {
       id.len() > 3
         && id.starts_with("pl.")
@@ -167,7 +171,22 @@ pub fn check(want: &CatalogItem) -> Result<()> {
 /// What the catalog calls it. A playlist's name is known only once it is added.
 pub async fn title(catalog: &Catalog, want: &CatalogItem) -> Result<String> {
   Ok(match want {
-    CatalogItem::Song(id) => catalog.song(*id).await?.title,
+    CatalogItem::Song(id) | CatalogItem::MusicVideo(id) => {
+      let found = catalog.song(*id).await?;
+      let video = matches!(want, CatalogItem::MusicVideo(_));
+      ensure!(
+        found.video == video,
+        fault!(
+          Invalid,
+          "{id} is the {} {:?}, not a {}",
+          if found.video { "music video" } else { "song" },
+          found.title,
+          if video { "music video" } else { "song" }
+        )
+      );
+
+      found.title
+    }
     CatalogItem::Album(id) => {
       catalog
         .album(*id)
@@ -182,7 +201,7 @@ pub async fn title(catalog: &Catalog, want: &CatalogItem) -> Result<String> {
 /// How many songs of it are in the library already.
 pub fn present(want: &CatalogItem, items: &[Node]) -> usize {
   let (code, id) = match want {
-    CatalogItem::Song(id) => ("ajsa", *id),
+    CatalogItem::Song(id) | CatalogItem::MusicVideo(id) => ("ajsa", *id),
     CatalogItem::Album(id) => ("aePI", *id),
     CatalogItem::Playlist(_) => return 0,
   };

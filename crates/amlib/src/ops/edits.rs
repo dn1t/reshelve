@@ -6,7 +6,7 @@
 
 use crate::edit::{Edit, Field, Restore, Value};
 use crate::error::fault;
-use crate::net::client::{StoreClient, Track, listed};
+use crate::net::client::{StoreClient, Track, is_video, listed, no_video};
 use crate::ops::backup::LYRICS_TOKEN;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::ops::link;
@@ -119,6 +119,10 @@ fn chosen<'a>(ids: &[u32], listing: &'a [Node]) -> Result<Vec<(u32, &'a [Node])>
       let row = rows
         .get(&id)
         .ok_or_else(|| fault!(NotFound, "track {id} is not in this library"))?;
+      ensure!(
+        !is_video(row),
+        no_video(&daap::find_str(row, "minm").unwrap_or_default())
+      );
 
       Ok((id, *row))
     })
@@ -228,7 +232,7 @@ pub fn plan(lib: &Listing, ids: &[u32], edit: &Edit) -> Result<Plan> {
 
     let mut more: Vec<_> = by_id(&lib.items)
       .into_iter()
-      .filter(|(id, row)| !picked.contains(id) && albums.contains(&on(row)))
+      .filter(|(id, row)| !picked.contains(id) && !is_video(row) && albums.contains(&on(row)))
       .collect();
     more.sort_by_key(|(id, _)| *id);
     songs.extend(more);
