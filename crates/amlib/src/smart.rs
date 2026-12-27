@@ -154,6 +154,10 @@ rule_fields! {
 }
 
 /// What a text has to be like. Upper and lower case are the same.
+///
+/// A song without this text is one that `IsNot`, `ContainsNot`, `StartsNotWith` and `EndsNotWith`
+/// fit: that is how Music on the Mac has it, and [`Library::matching`](crate::Library::matching). An
+/// iPhone leaves such a song out, as seen with a composer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextMatch {
   Is(String),
