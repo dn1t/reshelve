@@ -4,7 +4,7 @@
 
 use crate::client::MatchCheck;
 use crate::edit::{Field, Value};
-use crate::error::fault;
+use crate::error::{ErrorKind, Fault, fault};
 use crate::library::SongId;
 use crate::media::files::{Cover, Found};
 use crate::net::catalog::Catalog;
@@ -14,11 +14,11 @@ use crate::ops::artwork;
 use crate::ops::edits::{self, Left, Listing, Sending};
 use crate::ops::history::{self, Change, Entry, Run};
 use crate::ops::link;
-use crate::ops::upload::{self, Endpoints, Item, Playlist, Progress, count};
+use crate::ops::upload::{self, Endpoints, Item, Playlist, Progress, Refusal, count};
 use crate::signer::blocking;
 use crate::wire::body::{self, Spec};
 use crate::wire::daap::{self, Node};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
@@ -254,17 +254,17 @@ impl Importer<'_> {
       let state = match &i.progress {
         _ if i.already => "was already there, not sent".into(),
         Progress::Complete => "confirmed".into(),
-        Progress::Refused(why) => format!("refused: {why}"),
+        Progress::Refused(r) => format!("refused: {}", r.why),
         Progress::Waiting => "not finished".into(),
       };
 
       run.finish(at, &state)?;
     }
 
-    let refused: Vec<String> = items
+    let refused: Vec<(&Item, &Refusal)> = items
       .iter()
       .filter_map(|i| match &i.progress {
-        Progress::Refused(why) => Some(format!("{}: {why}", name(i))),
+        Progress::Refused(refusal) => Some((i, refusal)),
         _ => None,
       })
       .collect();
@@ -499,16 +499,27 @@ impl Importer<'_> {
       .map(|i| name(i))
       .collect();
 
-    ensure!(
-      refused.is_empty(),
-      fault!(
-        Rejected,
-        "{} of {} refused:\n  {}",
-        refused.len(),
-        count(total),
-        refused.join("\n  ")
-      )
-    );
+    if let Some((_, first)) = refused.first() {
+      let full = |(_, r): &&(&Item, &Refusal)| r.kind == ErrorKind::LimitReached;
+      let songs: Vec<String> = refused
+        .iter()
+        .map(|(i, r)| format!("{}: {}", name(i), r.why))
+        .collect();
+
+      bail!(Fault {
+        kind: refused
+          .iter()
+          .find(full)
+          .map_or(first.kind, |(_, r)| r.kind),
+        message: format!(
+          "{} of {} refused:\n  {}",
+          songs.len(),
+          count(total),
+          songs.join("\n  ")
+        ),
+      });
+    }
+
     ensure!(
       missing.is_empty(),
       fault!(

@@ -7,7 +7,7 @@
 //!   5. POST downloadRequests / uploadResponses   do the work the server asks for: hashes,
 //!      fingerprint, then PUTs of the audio, until all-work-completed
 
-use crate::error::fault;
+use crate::error::{ErrorKind, Fault, fault};
 use crate::media::audio::{Converter, Song, Tags, decode};
 use crate::media::shazam;
 use crate::net::client::{StoreClient, listed};
@@ -124,7 +124,54 @@ pub enum Progress {
   Waiting,
   Complete,
   /// The server turned this song down.
-  Refused(String),
+  Refused(Refusal),
+}
+
+/// Why the server turned a song down, or ended the session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+  pub kind: ErrorKind,
+  pub why: String,
+}
+
+impl Refusal {
+  /// Apple's numbers for it. `most` is how many uploaded songs the library can hold, if the server
+  /// said so. The limits are from Music's code [no server has sent one here].
+  fn read(error: i64, most: Option<i64>) -> Self {
+    let (kind, why) = match error {
+      4011 => (
+        ErrorKind::LimitReached,
+        match most {
+          Some(n) => {
+            format!("the library is full: Apple allows {n} uploaded songs in it (4011)")
+          }
+          None => {
+            "the library is full: it has as many uploaded songs as Apple allows (4011)".into()
+          }
+        },
+      ),
+      4018 | 4019 => (
+        ErrorKind::LimitReached,
+        format!(
+          "the library has as many playlists, or one of them as many songs, as Apple allows ({error})"
+        ),
+      ),
+      4020 => (
+        ErrorKind::Rejected,
+        "server could not match or accept this track (4020)".into(),
+      ),
+      4021 => (
+        ErrorKind::Rejected,
+        "server says this track is not eligible (4021)".into(),
+      ),
+      _ => (
+        ErrorKind::Rejected,
+        format!("server closed the track with error {error}"),
+      ),
+    };
+
+    Self { kind, why }
+  }
 }
 
 /// One file to upload, the id it is announced under, and how far it has come.
@@ -1177,7 +1224,12 @@ struct Session {
   respond_url: String,
   /// `session-id` and `match-session`, echoed back exactly as received.
   echo: Vec<(&'static str, Value)>,
+  /// How many songs one message of ours may have answers about.
+  batch: usize,
 }
+
+/// What Apple's code takes for `batch` when the server does not say.
+const BATCH: usize = 100;
 
 pub struct Uploader<'a> {
   /// Hears how far it has come.
@@ -1185,6 +1237,8 @@ pub struct Uploader<'a> {
   pub courier: &'a Courier,
   pub plan: Plan,
   match_state: i64,
+  /// How many uploaded songs the library can hold, once the server has said so.
+  most: Option<i64>,
   started: Instant,
   /// Tell the server that no fingerprint could be made, so that it cannot match by sound.
   pub no_match: bool,
@@ -1197,6 +1251,7 @@ impl<'a> Uploader<'a> {
       courier,
       plan,
       match_state: WAITING,
+      most: None,
       started: Instant::now(),
       no_match: false,
     }
@@ -1297,7 +1352,7 @@ impl<'a> Uploader<'a> {
   /// Check until the server is ready to match, then fetch the additional fields, which is
   /// the order Music.app goes in before its first downloadRequests.
   async fn session(&mut self, at: &Endpoints, mut update: Value) -> Result<Session> {
-    let (mut poll_url, mut respond_url) = (None, None);
+    let (mut poll_url, mut respond_url, mut batch) = (None, None, BATCH);
 
     let (ready, fields_url) = loop {
       let body = self
@@ -1323,6 +1378,18 @@ impl<'a> Uploader<'a> {
       respond_url = text(&r, "upload-responses-url")
         .map(String::from)
         .or(respond_url);
+
+      let limit = |key| int(&r, key).filter(|n| *n > 0);
+
+      if let Some(n) = limit("upload-responses-limit") {
+        log::info!("the server takes answers about {n} songs at a time");
+        batch = n as usize;
+      }
+
+      if let Some(n) = limit("max-non-purchases-limit-for-match") {
+        log::info!("this library can hold {n} uploaded songs");
+        self.most = Some(n);
+      }
 
       if r.get("need-fingerprints-url").is_some() {
         bail!("server wants Genius fingerprints before matching, which this tool cannot make");
@@ -1370,6 +1437,7 @@ impl<'a> Uploader<'a> {
         .into_iter()
         .filter_map(|k| Some((k, ready.get(k)?.clone())))
         .collect(),
+      batch,
     })
   }
 
@@ -1429,7 +1497,11 @@ impl<'a> Uploader<'a> {
         if let Some(e) = int(&reply, "error").filter(|e| *e != 0 && *e != 200)
           && is_true(&reply, "all-work-completed")
         {
-          bail!(fault!(Rejected, "server finished with error {e}"));
+          let Refusal { kind, why } = Refusal::read(e, self.most);
+          bail!(Fault {
+            kind,
+            message: format!("the server ended the session: {why}"),
+          });
         }
 
         finished |= is_true(&reply, "all-work-completed");
@@ -1470,7 +1542,7 @@ impl<'a> Uploader<'a> {
             .context("ticket has no cloud-id")?;
           results.push(dict([("cloud-id", id), ("actions", Value::Array(answers))]));
 
-          if report {
+          if report || results.len() >= session.batch {
             break;
           }
         }
@@ -1571,12 +1643,9 @@ impl<'a> Uploader<'a> {
       }
 
       if name == "complete" {
-        let refused = match int(action, "error").filter(|e| *e != 0 && *e != 200) {
-          Some(4021) => Some("server says this track is not eligible (4021)".into()),
-          Some(4020) => Some("server could not match or accept this track (4020)".into()),
-          Some(e) => Some(format!("server closed the track with error {e}")),
-          None => None,
-        };
+        let refused = int(action, "error")
+          .filter(|e| *e != 0 && *e != 200)
+          .map(|e| Refusal::read(e, self.most));
 
         let item = &mut self.plan.items[i];
         item.prepared = None;
@@ -1966,6 +2035,16 @@ mod tests {
 
   fn ids() -> Identity {
     Identity::parse("dsid=1\ncuid=a\ntroveid=b\nitunes-platform=Windows\nitunes-version=1").unwrap()
+  }
+
+  #[test]
+  fn limits_are_told_from_refusals() {
+    let full = Refusal::read(4011, Some(100_000));
+
+    assert_eq!(full.kind, ErrorKind::LimitReached);
+    assert!(full.why.contains("100000 uploaded songs"), "{}", full.why);
+    assert_eq!(Refusal::read(4019, None).kind, ErrorKind::LimitReached);
+    assert_eq!(Refusal::read(4021, None).kind, ErrorKind::Rejected);
   }
 
   #[test]

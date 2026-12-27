@@ -25,6 +25,9 @@ pub enum ErrorKind {
   Network,
   /// Apple answered with an error.
   Rejected,
+  /// One of Apple's limits is reached: for uploaded songs, for playlists, or for the songs in one.
+  /// Trying again helps only once something is deleted.
+  LimitReached,
   /// Something was sent, but the library does not show what it should. Look at the
   /// [`History`](crate::History) before going on.
   Unverified,
