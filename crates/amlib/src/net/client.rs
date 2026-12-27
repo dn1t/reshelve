@@ -118,6 +118,64 @@ pub fn listed(nodes: &[Node]) -> Vec<&[Node]> {
   items
 }
 
+/// One of the library's lists, and how to ask for it.
+pub struct List {
+  /// What is in it, for messages.
+  pub name: &'static str,
+  /// The file it is saved as.
+  pub file: &'static str,
+  ask: &'static str,
+  /// The code of an entry's id.
+  pub key: &'static str,
+  /// The code its id has among those that are gone.
+  pub gone: &'static str,
+}
+
+impl List {
+  /// The way the Android client asks for them.
+  pub const SONGS: List = List {
+    name: "songs",
+    file: "items.dmap",
+    ask: "items?meta=all",
+    key: "miid",
+    gone: "miid",
+  };
+
+  /// Songs as the Android client asks for them, plus what the Windows client also wants: the smart
+  /// playlists' rules and the folder each one is in.
+  pub const PLAYLISTS: List = List {
+    name: "playlists",
+    file: "playlists.dmap",
+    ask: "containers?meta=daap.playlistsongs,dmap.parentcontainerid,com.apple.itunes.playlist-kind,com.apple.itunes.playlist-data&supportedFeatures=1",
+    key: "miid",
+    gone: "miid",
+  };
+
+  /// The playlists with every field.
+  pub const PLAYLISTS_WHOLE: List = List {
+    file: "playlists-all.dmap",
+    ask: "containers?meta=all&supportedFeatures=1",
+    ..List::PLAYLISTS
+  };
+
+  /// The albums as the server puts songs together.
+  pub const ALBUMS: List = List {
+    name: "albums",
+    file: "albums.dmap",
+    ask: "groups?groupType=albums&meta=all",
+    key: "ajAi",
+    gone: "ajCI",
+  };
+
+  pub const ARTISTS: List = List {
+    name: "artists",
+    file: "artists.dmap",
+    ask: "groups?groupType=artists&meta=all",
+    key: "arid",
+    gone: "ajCI",
+  };
+}
+
 /// Who gets to hear how far a run has come.
 pub type Watcher = Arc<dyn Fn(Progress) + Send + Sync>;
 
@@ -347,34 +405,28 @@ impl StoreClient {
     }
   }
 
-  /// The cloud library's tracks, the way the Android client reads them: a signed
-  /// `GET /databases/<db>/items?meta=all`. Read-only.
-  pub async fn items(&self) -> anyhow::Result<Vec<Node>> {
-    let url = format!("{}/databases/{}/items?meta=all", self.base, DATABASE);
-    self.read_pages("items", &url).await
+  /// One of the library's lists. With `(had, now)` only what changed between these revisions, if the
+  /// server goes along. Read-only.
+  pub async fn list(&self, list: &List, since: Option<(u32, u32)>) -> anyhow::Result<Vec<Node>> {
+    let changes = since
+      .map(|(had, now)| format!("&revision-number={now}&delta={had}"))
+      .unwrap_or_default();
+    let url = format!("{}/databases/{}/{}{changes}", self.base, DATABASE, list.ask);
+
+    self.read_pages(list.name, &url).await
   }
 
-  /// The cloud library's playlists: songs as the Android client asks for them, plus what the
-  /// Windows client also wants, the smart playlists' rules and the folder each one is in.
+  pub async fn items(&self) -> anyhow::Result<Vec<Node>> {
+    self.list(&List::SONGS, None).await
+  }
+
   pub async fn playlists(&self) -> anyhow::Result<Vec<Node>> {
-    let url = format!(
-      "{}/databases/{}/containers?meta=daap.playlistsongs,dmap.parentcontainerid,com.apple.itunes.playlist-kind,com.apple.itunes.playlist-data&supportedFeatures=1",
-      self.base, DATABASE
-    );
-    self.read_pages("playlists", &url).await
+    self.list(&List::PLAYLISTS, None).await
   }
 
   /// The playlists with every field.
   pub async fn playlists_all(&self) -> anyhow::Result<Vec<Node>> {
-    self
-      .read_pages(
-        "playlists",
-        &format!(
-          "{}/databases/{}/containers?meta=all&supportedFeatures=1",
-          self.base, DATABASE
-        ),
-      )
-      .await
+    self.list(&List::PLAYLISTS_WHOLE, None).await
   }
 
   /// Everything the server tells about the songs and playlists, to compare with or restore from
@@ -390,9 +442,9 @@ impl StoreClient {
     std::fs::create_dir(dir).with_context(|| format!("making the new folder {}", dir.display()))?;
 
     for (name, nodes) in [
-      ("items.dmap", items),
-      ("playlists.dmap", &lists),
-      ("playlists-all.dmap", &full),
+      (List::SONGS.file, items),
+      (List::PLAYLISTS.file, &lists),
+      (List::PLAYLISTS_WHOLE.file, &full),
     ] {
       std::fs::write(dir.join(name), daap::encode(nodes))?;
     }
@@ -412,14 +464,45 @@ impl StoreClient {
     self.read("pins", &url, &[]).await
   }
 
-  /// The library's "albums" or "artists", as the server puts songs together. Read-only.
-  pub async fn groups(&self, group_type: &str) -> anyhow::Result<Vec<Node>> {
-    let url = format!(
-      "{}/databases/{}/groups?groupType={}&meta=all",
-      self.base, DATABASE, group_type
-    );
+  /// A question that Apple's apps send as a POST with a body. It changes nothing.
+  pub async fn question(&self, ask: &str, body: &[u8]) -> anyhow::Result<Vec<Node>> {
+    let url = format!("{}/databases/{}/{ask}", self.base, DATABASE);
 
-    self.read_pages(group_type, &url).await
+    let req = self.daap_common(self.http.post(&url));
+    let req = self
+      .signed("POST", &url, body, req)?
+      .header("Content-Type", "application/x-dmap-tagged")
+      .body(body.to_vec());
+    let resp = req.send().await.with_context(|| format!("{ask} failed"))?;
+    let http = resp.status();
+    let nodes = daap::parse(&resp.bytes().await?);
+    let status = daap::find_u32(&nodes, "mstt").unwrap_or(0);
+
+    // The answer can hold addresses that open files, so an error does not show it.
+    if !http.is_success() || status != 200 {
+      return Err(fault!(Rejected, "{ask}: HTTP {http}, DAAP status {status}"));
+    }
+
+    Ok(nodes)
+  }
+
+  /// A file of the user's own, from the address the library gave for it. Whoever has the address can
+  /// open the file: so it goes out without any account data, and stays out of every message.
+  pub async fn own_file(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+    let url = check_url(url, &self.base, ".blobstore.apple.com")
+      .map_err(|_| anyhow!("the file is at an address that is not known here"))?;
+    let resp = self.http.get(url).send().await;
+    let resp = resp.map_err(reqwest::Error::without_url)?;
+    let status = resp.status();
+    anyhow::ensure!(status.is_success(), fault!(Rejected, "HTTP {status}"));
+
+    Ok(
+      resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .to_vec(),
+    )
   }
 
   /// Send an edit body. Fails unless the server reports success for the edit AND for every item.

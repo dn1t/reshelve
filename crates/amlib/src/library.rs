@@ -4,11 +4,14 @@ use crate::edit::{Field, Love, Rating, Stars, Value};
 use crate::error::{Result, fault};
 use crate::net::client::{StoreClient, Track, listed};
 use crate::ops::edits::{self, Listing};
-use crate::ops::{duplicates, playlists};
+use crate::ops::marks::{self, Shelf, Tap};
+use crate::ops::sync::{self, Had, Lists, Stand};
+use crate::ops::{backup, duplicates, playlists};
 use crate::playlist::Playlist;
+use crate::smart::SmartRules;
 use crate::wire::body::{self, COMPUTED};
 use crate::wire::daap::{self, Node};
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -102,6 +105,8 @@ pub struct Song {
   pub added: Option<SystemTime>,
   pub source: Source,
   pub cover: Cover,
+  /// The SHA-256 of its own lyrics. None if it has none, also if Apple has lyrics for it.
+  pub lyrics: Option<String>,
   /// The song of Apple's catalog behind it.
   pub catalog_song: Option<u64>,
   /// The album of Apple's catalog it is on. Apple does not list it for an upload that was
@@ -148,6 +153,8 @@ impl Song {
         false if track.has_custom_artwork() => Cover::Own(track.artwork_token.to_lowercase()),
         false => Cover::Apple,
       },
+      lyrics: Some(text(backup::LYRICS_TOKEN).to_lowercase())
+        .filter(|t| backup::is_own(t.as_bytes())),
       catalog_song: id("ajsa"),
       catalog_album: track.catalog_album,
       album_key: text("ajAi"),
@@ -214,50 +221,117 @@ pub struct Duplicates {
   pub beware: Vec<String>,
 }
 
-/// The songs and playlists of an account at one moment.
+/// Something pinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pin {
+  /// None if it is not in the library, or of a kind that this crate does not know.
+  pub item: Option<Item>,
+  /// What a tap on it does, if this crate knows it.
+  pub tap: Option<Tap>,
+}
+
+/// The songs, albums, playlists and pins of an account at one moment.
 ///
 /// It comes from [`Client::library`](crate::Client::library), does not change by itself, and is
-/// cheap to clone. After a write, read a new one.
+/// cheap to clone. After a write, [refresh](crate::Client::refresh) it.
 #[derive(Clone)]
 pub struct Library {
   inner: Arc<Inner>,
 }
 
 struct Inner {
-  /// Apple's count of changes; None for one from a folder.
-  revision: Option<u32>,
-  items: Arc<Vec<Node>>,
-  lists: Arc<Vec<Node>>,
+  /// None for one that was saved without it, such as those of the history.
+  stand: Option<Stand>,
+  /// Whether it comes from Apple and not from a folder.
+  live: bool,
+  lists: Lists,
   songs: Vec<Song>,
   places: HashMap<SongId, usize>,
   playlists: Vec<Playlist>,
 }
 
-const SONGS: &str = "items.dmap";
-const PLAYLISTS: &str = "playlists.dmap";
-
 impl Library {
+  /// Read everything.
   pub(crate) async fn read(cli: &StoreClient) -> anyhow::Result<Self> {
     // The revision comes first: anything that changes from there on makes it move.
-    let listing = Listing::read(cli).await?;
-    let lists = cli.playlists().await?;
+    let revision = cli.current_revision().await?;
+    let whole = SystemTime::now();
+    let lists = sync::read(cli, revision, None).await?;
 
-    Self::new(Some(listing.revision), listing.items, lists.into())
+    Self::new(Some(Stand { revision, whole }), true, lists)
   }
 
-  fn new(
-    revision: Option<u32>,
-    items: Arc<Vec<Node>>,
-    lists: Arc<Vec<Node>>,
-  ) -> anyhow::Result<Self> {
-    let songs: Vec<Song> = listed(&items).into_iter().filter_map(Song::read).collect();
+  /// Read what changed since. That is everything if this library does not say where it stands.
+  pub(crate) async fn refresh(&self, cli: &StoreClient) -> anyhow::Result<Self> {
+    let (Some(stand), Some(_)) = (self.inner.stand, &self.inner.lists.marks) else {
+      return Self::read(cli).await;
+    };
+
+    let revision = cli.current_revision().await?;
+    ensure!(
+      revision >= stand.revision,
+      fault!(
+        Invalid,
+        "the account's library is at revision {revision}, before this one at {}; it seems to be that of another account",
+        stand.revision
+      )
+    );
+
+    if revision == stand.revision {
+      return match self.inner.live {
+        true => Ok(self.clone()),
+        false => Self::new(self.inner.stand, true, self.inner.lists.clone()),
+      };
+    }
+
+    let had = Had {
+      revision: stand.revision,
+      lists: &self.inner.lists,
+    };
+    let lists = sync::read(cli, revision, Some(had)).await?;
+
+    Self::new(Some(Stand { revision, ..stand }), true, lists)
+  }
+
+  /// Read everything again, and take it for what is right.
+  pub(crate) async fn reread(&self, cli: &StoreClient) -> anyhow::Result<Self> {
+    let now = Self::read(cli).await?;
+
+    // One of Apple's servers can lag behind for a moment, so do not believe a difference at once.
+    if now.revision() == self.revision() && !now.says_the_same(self) {
+      tokio::time::sleep(Duration::from_secs(3)).await;
+      return Self::read(cli).await;
+    }
+
+    Ok(now)
+  }
+
+  /// Whether nothing has changed since `old`, not even its revision.
+  pub(crate) fn is_still(&self, old: &Library) -> bool {
+    self.inner.live == old.inner.live
+      && self.revision() == old.revision()
+      && self.inner.lists.same(&old.inner.lists, true)
+  }
+
+  /// Whether both have the same content. The revision also moves for changes that do not show, some
+  /// seconds after a love for example.
+  pub(crate) fn says_the_same(&self, other: &Library) -> bool {
+    self.inner.lists.same(&other.inner.lists, false)
+  }
+
+  fn new(stand: Option<Stand>, live: bool, lists: Lists) -> anyhow::Result<Self> {
+    let songs: Vec<Song> = listed(&lists.songs)
+      .into_iter()
+      .filter_map(Song::read)
+      .collect();
     let places = songs.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
-    let playlists = playlists::list(&lists)?;
+    let playlists = playlists::list(&lists.playlists)?;
 
     Ok(Self {
       inner: Arc::new(Inner {
-        revision,
-        items,
+        stand,
+        live,
         lists,
         songs,
         places,
@@ -266,50 +340,24 @@ impl Library {
     })
   }
 
-  /// A library that was [saved](Self::save) into a folder. It can be looked at, compared and
-  /// restored from, but nothing can be planned from it.
+  /// A library that was [saved](Self::save) into a folder, or that is in a
+  /// [`History`](crate::History).
+  ///
+  /// It can be looked at, compared and restored from. Before anything can be planned from it, it
+  /// has to be [refreshed](crate::Client::refresh).
   pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-    let read = |file: &str| -> anyhow::Result<Vec<Node>> {
-      let path = dir.as_ref().join(file);
-      let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-      let nodes = daap::parse(&bytes);
+    let (lists, stand) = Lists::open(dir.as_ref())?;
 
-      ensure!(
-        !listed(&nodes).is_empty() || daap::find_u32(&nodes, "mtco") == Some(0),
-        fault!(Storage, "{} is not a listing", path.display())
-      );
-
-      Ok(nodes)
-    };
-
-    let items = read(SONGS)?;
-    if (listed(&items).len() as u64) < daap::find_u64(&items, "mtco") {
-      return Err(
-        fault!(
-          Storage,
-          "the library in {} is cut short",
-          dir.as_ref().display()
-        )
-        .into(),
-      );
-    }
-
-    Ok(Self::new(None, items.into(), read(PLAYLISTS)?.into())?)
+    Ok(Self::new(stand, false, lists)?)
   }
 
-  /// Save it into a new folder, which [`open`](Self::open) reads. It is private to the account.
+  /// Save it into a new folder, or in place of the one that was saved there before.
+  /// [`open`](Self::open) reads it. It is private to the account.
+  ///
+  /// Use a folder for each account. For a safe copy that also has your covers and lyrics, see
+  /// [`Client::backup`](crate::Client::backup).
   pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
-    let dir = dir.as_ref();
-    let write = || -> anyhow::Result<()> {
-      std::fs::create_dir(dir)
-        .with_context(|| format!("making the new folder {}", dir.display()))?;
-      std::fs::write(dir.join(SONGS), daap::encode(self.items()))?;
-      std::fs::write(dir.join(PLAYLISTS), daap::encode(self.lists()))?;
-
-      Ok(())
-    };
-
-    Ok(write()?)
+    Ok(self.inner.lists.save(dir.as_ref(), self.inner.stand)?)
   }
 
   /// Every song, in Apple's order.
@@ -376,42 +424,89 @@ impl Library {
   /// Songs that may be in here more than once. It compares names, lengths and Apple's numbers, not
   /// the sound, so it can be wrong both ways.
   pub fn duplicates(&self) -> Vec<Duplicates> {
-    duplicates::report(&self.inner.items)
+    duplicates::report(self.items())
   }
 
-  /// Everything that is different in `later`, one line each.
+  /// The songs that fit the rules of a smart playlist, worked out here from what this library says.
+  ///
+  /// It looks at the rules only: if there is a [limit](SmartRules::limit), each device picks some of
+  /// these songs by itself.
+  pub fn matching(&self, rules: &SmartRules) -> Result<Vec<&Song>> {
+    rules.check()?;
+    let now = SystemTime::now();
+
+    Ok(self.songs().iter().filter(|s| rules.fits(s, now)).collect())
+  }
+
+  /// Whether something is loved or disliked. None if it is not in the library, or if this one was
+  /// saved without that, as those of the history are.
+  pub fn love(&self, item: Item) -> Option<Love> {
+    match item {
+      Item::Song(id) => self.song(id).map(|s| s.love),
+      _ => marks::love_of(self.shelf()?, item),
+    }
+  }
+
+  /// What is pinned to the top of the library, in order. None if this library was saved without
+  /// that, as those of the history are.
+  pub fn pins(&self) -> Option<Vec<Pin>> {
+    Some(marks::shown(self.shelf()?))
+  }
+
+  /// Everything that is different in `later`, one line each. Loves of albums, artists and
+  /// playlists, and pins, are compared if both libraries have them.
   pub fn differences(&self, later: &Library) -> Result<Vec<String>> {
-    let mut out = edits::compare(&self.inner.items, &later.inner.items);
-    out.extend(playlists::compare(&self.inner.lists, &later.inner.lists)?);
+    let (old, new) = (&self.inner.lists, &later.inner.lists);
+    let mut out = edits::compare(&old.songs, &new.songs);
+    out.extend(playlists::compare(&old.playlists, &new.playlists)?);
+
+    if let (Some(old), Some(new)) = (&old.marks, &new.marks) {
+      out.extend(marks::compare(old, new));
+    }
 
     Ok(out)
   }
 
-  /// Apple's count of the changes made to the library so far; None for one from a folder.
+  /// Apple's count of the changes made to the library so far. None for one that was saved without
+  /// it, as those of the history are.
   pub fn revision(&self) -> Option<u32> {
-    self.inner.revision
+    self.inner.stand.map(|s| s.revision)
+  }
+
+  /// When everything was last read whole, and not only what changed. See
+  /// [`Client::refresh`](crate::Client::refresh).
+  pub fn read_whole(&self) -> Option<SystemTime> {
+    self.inner.stand.map(|s| s.whole)
   }
 
   pub(crate) fn items(&self) -> &[Node] {
-    &self.inner.items
+    &self.inner.lists.songs
   }
 
   pub(crate) fn lists(&self) -> &Arc<Vec<Node>> {
-    &self.inner.lists
+    &self.inner.lists.playlists
+  }
+
+  /// The library for what has to do with love and pins; None if it was saved without them.
+  pub(crate) fn shelf(&self) -> Option<Shelf<'_>> {
+    Some(Shelf {
+      songs: self.items(),
+      marks: self.inner.lists.marks.as_ref()?,
+    })
   }
 
   /// The songs for the operations that plan a change.
   pub(crate) fn listing(&self) -> anyhow::Result<Listing> {
-    let revision = self.inner.revision.ok_or_else(|| {
+    let revision = self.revision().filter(|_| self.inner.live).ok_or_else(|| {
       fault!(
         Invalid,
-        "this library was read from a folder; plan from the one Apple has now"
+        "this library was read from a folder; refresh it before planning anything"
       )
     })?;
 
     Ok(Listing {
       revision,
-      items: self.inner.items.clone(),
+      items: self.inner.lists.songs.clone(),
     })
   }
 }
@@ -419,7 +514,7 @@ impl Library {
 impl fmt::Debug for Library {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Library")
-      .field("revision", &self.inner.revision)
+      .field("revision", &self.revision())
       .field("songs", &self.inner.songs.len())
       .field("playlists", &self.inner.playlists.len())
       .finish()
@@ -452,7 +547,17 @@ pub(crate) mod tests {
 
     let lists = daap::parse(&u32_("mtco", 0));
 
-    Library::new(Some(4), items.into(), lists.into()).unwrap()
+    let stand = Stand {
+      revision: 4,
+      whole: SystemTime::UNIX_EPOCH,
+    };
+    let lists = Lists {
+      songs: items.into(),
+      playlists: lists.into(),
+      marks: None,
+    };
+
+    Library::new(Some(stand), true, lists).unwrap()
   }
 
   #[test]

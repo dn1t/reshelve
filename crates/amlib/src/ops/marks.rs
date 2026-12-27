@@ -11,14 +11,19 @@
 use crate::edit::Love;
 use crate::error::fault;
 use crate::library::{Item, PlaylistId, SongId};
-use crate::net::client::{StoreClient, listed};
+use crate::net::client::{List, StoreClient};
+use crate::ops::edits::Left;
 use crate::ops::history::{Change, Entry, Run, same};
 use crate::ops::playlists::now;
+use crate::ops::sync::{entries, own};
+use crate::plan::Stage;
 use crate::wire::body;
 use crate::wire::daap::{self, Node, tlv, u32_};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Stands for the whole list of pins in the journal.
@@ -77,43 +82,109 @@ impl PinAction {
   }
 }
 
-/// An entry's own fields. A playlist also holds the ids of its songs.
-fn own(row: &[Node], want: &str) -> Vec<u8> {
-  row
-    .iter()
-    .find_map(|n| match n {
-      Node::Leaf { code, bytes } if code == want => Some(bytes.clone()),
-      _ => None,
-    })
-    .unwrap_or_default()
-}
+/// Playlist, song, artist and album, as `mikd`.
+const PLAYLIST: u8 = 1;
+const SONG: u8 = 2;
+const ARTIST: u8 = 6;
+const ALBUM: u8 = 7;
 
 fn key_code(kind: u8) -> &'static str {
   match kind {
-    6 => "arid",
-    7 => "ajAi",
+    ARTIST => "arid",
+    ALBUM => "ajAi",
     _ => "miid",
   }
 }
 
 fn kind_name(kind: u8) -> &'static str {
   match kind {
-    1 => "playlist",
-    2 => "song",
-    6 => "artist",
-    7 => "album",
+    PLAYLIST => "playlist",
+    SONG => "song",
+    ARTIST => "artist",
+    ALBUM => "album",
     _ => "thing",
   }
 }
 
-async fn listing(cli: &StoreClient, kind: u8) -> Result<Vec<Node>> {
+fn list_of(kind: u8) -> &'static List {
   match kind {
-    1 => cli.playlists_all().await,
-    2 => cli.items().await,
-    6 => cli.groups("artists").await,
-    _ => cli.groups("albums").await,
+    PLAYLIST => &List::PLAYLISTS_WHOLE,
+    SONG => &List::SONGS,
+    ARTIST => &List::ARTISTS,
+    _ => &List::ALBUMS,
   }
 }
+
+/// What a thing is called, from its entry.
+fn title(row: &[Node], kind: u8) -> String {
+  let code = match kind {
+    ARTIST => "asar",
+    ALBUM => "asal",
+    _ => "minm",
+  };
+
+  String::from_utf8_lossy(own(row, code)).into_owned()
+}
+
+fn is_folder(row: &[Node], kind: u8) -> bool {
+  kind == PLAYLIST && own(row, "aePK") == [4]
+}
+
+/// The lists that know of love and pins, besides the songs.
+#[derive(Clone)]
+pub struct Marks {
+  /// With every field.
+  pub playlists: Arc<Vec<Node>>,
+  pub albums: Arc<Vec<Node>>,
+  pub artists: Arc<Vec<Node>>,
+  pub pins: Arc<Vec<Node>>,
+}
+
+impl Marks {
+  /// The pins in their order; None if one is listed in a way that is not known here.
+  pub fn pinned(&self) -> Option<Vec<Pin>> {
+    read_pins(&self.pins)
+  }
+}
+
+/// A library, as far as love and pins go.
+#[derive(Clone, Copy)]
+pub struct Shelf<'a> {
+  pub songs: &'a [Node],
+  pub marks: &'a Marks,
+}
+
+impl<'a> Shelf<'a> {
+  fn list(self, kind: u8) -> &'a [Node] {
+    match kind {
+      PLAYLIST => &self.marks.playlists,
+      SONG => self.songs,
+      ARTIST => &self.marks.artists,
+      _ => &self.marks.albums,
+    }
+  }
+
+  /// The entries of a kind by their ids.
+  fn rows(self, kind: u8) -> HashMap<&'a [u8], &'a [Node]> {
+    entries(self.list(kind))
+      .into_iter()
+      .map(|r| (own(r, key_code(kind)), r))
+      .collect()
+  }
+
+  /// The pins as they are, and how many there can be.
+  fn pins(self) -> Result<(Vec<Pin>, usize)> {
+    let pins = &self.marks.pins;
+
+    Ok((
+      self.marks.pinned().context(UNKNOWN_PIN)?,
+      daap::find_u64(pins, "mmtc") as usize,
+    ))
+  }
+}
+
+const UNKNOWN_PIN: &str =
+  "a pin was listed in a way that is not known here, so the pins are left alone";
 
 /// Something that can be loved or pinned: a song, album, artist or playlist.
 #[derive(Clone, PartialEq, Debug)]
@@ -131,7 +202,7 @@ impl Thing {
   }
 
   fn row<'a>(&self, nodes: &'a [Node]) -> Option<&'a [Node]> {
-    listed(nodes)
+    entries(nodes)
       .into_iter()
       .find(|r| own(r, key_code(self.kind)) == self.key)
   }
@@ -147,19 +218,19 @@ impl Thing {
 }
 
 /// A thing found in the library.
-struct Target {
+struct Target<'a> {
   thing: Thing,
   id: u32,
   name: String,
-  row: Vec<Node>,
+  row: &'a [Node],
 }
 
-async fn find(cli: &StoreClient, item: Item, items: &[Node]) -> Result<Target> {
+fn find(shelf: Shelf<'_>, item: Item) -> Result<Target<'_>> {
   let (kind, id) = match item {
-    Item::Playlist(id) => (1, id.0),
-    Item::Song(id) => (2, id.0),
-    Item::Artist(song) => (6, song.0),
-    Item::Album(song) => (7, song.0),
+    Item::Playlist(id) => (PLAYLIST, id.0),
+    Item::Song(id) => (SONG, id.0),
+    Item::Artist(song) => (ARTIST, song.0),
+    Item::Album(song) => (ALBUM, song.0),
   };
   let word = kind_name(kind);
   let mut thing = Thing {
@@ -167,41 +238,31 @@ async fn find(cli: &StoreClient, item: Item, items: &[Node]) -> Result<Target> {
     key: id.to_be_bytes().into(),
   };
 
-  if kind > 2 {
-    let song = listed(items)
+  if kind > SONG {
+    let song = entries(shelf.songs)
       .into_iter()
       .find(|r| own(r, "miid") == thing.key)
       .ok_or_else(|| fault!(NotFound, "song {id} is not in this library"))?;
-    thing.key = own(song, key_code(kind));
+    thing.key = own(song, key_code(kind)).to_vec();
     ensure!(
       !thing.key.is_empty(),
       fault!(Invalid, "song {id} is on no {word}")
     );
   }
 
-  let nodes = listing(cli, kind).await?;
   let row = thing
-    .row(&nodes)
+    .row(shelf.list(kind))
     .ok_or_else(|| fault!(NotFound, "there is no {word} {id} in this library"))?;
   ensure!(
-    kind != 1 || own(row, "aePK") != [4],
+    !is_folder(row, kind),
     fault!(Invalid, "{id} is a folder, which cannot be loved or pinned")
-  );
-
-  let name = own(
-    row,
-    match kind {
-      6 => "asar",
-      7 => "asal",
-      _ => "minm",
-    },
   );
 
   Ok(Target {
     thing,
     id,
-    name: String::from_utf8_lossy(&name).into_owned(),
-    row: row.to_vec(),
+    name: title(row, kind),
+    row,
   })
 }
 
@@ -216,7 +277,7 @@ pub fn item(thing: &Thing, items: &[Node]) -> Option<Item> {
     });
   }
 
-  let song = listed(items)
+  let song = entries(items)
     .into_iter()
     .find(|r| own(r, key_code(thing.kind)) == thing.key)?;
   let id = SongId(daap::find_u32(song, "miid")?);
@@ -234,29 +295,27 @@ pub struct Pin {
   pub tap: u8,
 }
 
-/// The pins in their order, and how many there can be.
-pub async fn pins(cli: &StoreClient) -> Result<(Vec<Pin>, usize)> {
-  let nodes = cli.pins().await?;
-  let rows = listed(&nodes);
-  ensure!(
-    rows.len() as u64 >= daap::find_u64(&nodes, "mtco"),
-    "the server did not list all pins; nothing was sent"
-  );
+fn read_pins(nodes: &[Node]) -> Option<Vec<Pin>> {
   let read = |r: &[Node]| {
     let kind = *own(r, "mikd").first()?;
-    let key = own(r, key_code(kind));
+    let key = own(r, key_code(kind)).to_vec();
+
     (!key.is_empty()).then(|| Pin {
       thing: Thing { kind, key },
       tap: own(r, "ajtp").last().copied().unwrap_or(0),
     })
   };
+  let rows = entries(nodes);
 
-  let all: Option<Vec<Pin>> = rows.into_iter().map(read).collect();
+  if (rows.len() as u64) < daap::find_u64(nodes, "mtco") {
+    return None;
+  }
 
-  Ok((
-    all.context("a pin was listed in a way this tool does not know; nothing was sent")?,
-    daap::find_u64(&nodes, "mmtc") as usize,
-  ))
+  rows.into_iter().map(read).collect()
+}
+
+async fn pins(cli: &StoreClient) -> Result<Vec<Pin>> {
+  read_pins(&cli.pins().await?).context(UNKNOWN_PIN)
 }
 
 /// For the journal: `kind tap key` in lines, the key in hex.
@@ -399,153 +458,208 @@ fn love_name(v: &[u8]) -> &'static str {
   }
 }
 
-/// A change of love or pins, worked out and not sent.
+/// Changes of love and pins, worked out and not sent.
+#[derive(Default)]
 pub struct Plan {
-  pub entry: Entry,
-  work: Work,
+  loves: Vec<(Thing, Entry)>,
+  pins: Option<Pins>,
+  /// What stays as it is, and why.
+  pub left: Vec<Left>,
 }
 
-enum Work {
-  Love(Thing),
-  Pins { old: Vec<Pin>, want: Vec<Pin> },
+/// One list of pins that becomes another.
+struct Pins {
+  old: Vec<Pin>,
+  want: Vec<Pin>,
+  entry: Entry,
 }
 
-/// Send a plan as a run of its own. `items` is the library as it is.
+impl Plan {
+  /// Every write, in the order they are sent.
+  pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+    let loves = self.loves.iter().map(|(_, e)| e);
+    loves.chain(self.pins.as_ref().map(|p| &p.entry))
+  }
+
+  /// The love of one thing, unless it is so already.
+  fn love(&mut self, thing: Thing, entry: Entry) {
+    let change = &entry.changes[0];
+    let new = change.new.as_deref().unwrap_or_default();
+
+    if !same("aels", &change.old, new) {
+      self.loves.push((thing, entry));
+    }
+  }
+
+  /// Another list of pins, unless it is the same one.
+  fn arrange(&mut self, old: Vec<Pin>, want: Vec<Pin>, mut entry: Entry) {
+    if steps(&old, &want).is_empty() {
+      return;
+    }
+
+    entry.changes = vec![Change {
+      code: PINS.into(),
+      old: pack(&old),
+      new: Some(pack(&want)),
+      after: None,
+    }];
+    self.pins = Some(Pins { old, want, entry });
+  }
+
+  fn leave(&mut self, entry: Entry, why: impl Into<String>) {
+    self.left.push(Left {
+      entry,
+      why: why.into(),
+    });
+  }
+}
+
+/// Send a plan as one run. `items` is the library as it is.
 pub async fn apply(cli: &StoreClient, history: &Path, items: &[Node], plan: Plan) -> Result<()> {
-  match plan.work {
-    Work::Love(thing) => send_love(cli, history, items, &thing, plan.entry).await,
-    Work::Pins { old, want } => send_pins(cli, history, items, &old, &want, plan.entry).await,
-  }
-}
+  let total = plan.entries().count();
+  let mut run = Run::begin(history, cli, items).await?;
 
-/// The love of one thing, unless it is so already.
-fn love_plan(thing: Thing, entry: Entry) -> Option<Plan> {
-  let change = &entry.changes[0];
-  let same = same(
-    "aels",
-    &change.old,
-    change.new.as_deref().unwrap_or_default(),
-  );
-
-  (!same).then_some(Plan {
-    entry,
-    work: Work::Love(thing),
-  })
-}
-
-/// Another list of pins, unless it is the same one.
-fn pins_plan(old: Vec<Pin>, want: Vec<Pin>, mut entry: Entry) -> Option<Plan> {
-  if steps(&old, &want).is_empty() {
-    return None;
+  if let Some(p) = &plan.pins {
+    ensure!(
+      pins(cli).await? == p.old,
+      fault!(
+        Changed,
+        "the pins were changed elsewhere meanwhile; nothing was sent. Run it again"
+      )
+    );
   }
 
-  entry.changes = vec![Change {
-    code: PINS.into(),
-    old: pack(&old),
-    new: Some(pack(&want)),
-    after: None,
-  }];
+  let (mut sent, mut done) = (Vec::new(), Ok(()));
 
-  Some(Plan {
-    entry,
-    work: Work::Pins { old, want },
-  })
+  for (thing, entry) in plan.loves {
+    cli.progress(Stage::Marks, sent.len(), total);
+
+    match send_love(cli, &mut run, &thing, entry).await {
+      Ok(at) => sent.push((thing, at)),
+      Err(e) => {
+        done = Err(e);
+        break;
+      }
+    }
+  }
+
+  // Look at what went out even if the next one failed.
+  let shown = confirm(cli, &mut run, &sent).await;
+  done.and(shown)?;
+
+  if let Some(p) = plan.pins {
+    cli.progress(Stage::Marks, sent.len(), total);
+    send_pins(cli, &mut run, p).await?;
+  }
+
+  cli.progress(Stage::Marks, total, total);
+
+  Ok(())
 }
 
-/// Send the love of one thing, and read it back.
-async fn send_love(
-  cli: &StoreClient,
-  history: &Path,
-  items: &[Node],
-  thing: &Thing,
-  e: Entry,
-) -> Result<()> {
-  let change = &e.changes[0];
-  let new = change.new.clone().unwrap_or_default();
+/// Send the love of one thing. Returns its place in the run.
+async fn send_love(cli: &StoreClient, run: &mut Run, thing: &Thing, e: Entry) -> Result<usize> {
+  let new = e.changes[0].new.clone().unwrap_or_default();
 
   log::info!(
     "{} {:?}: {} -> {}",
     kind_name(thing.kind),
     e.title,
-    love_name(&change.old),
+    love_name(&e.changes[0].old),
     love_name(&new)
   );
 
-  let mut run = Run::begin(history, cli, items).await?;
+  // Not counted on from the last one: loving something can count as several changes.
   let revision = cli.current_revision().await?;
   let at = run.plan(e, revision)?;
   let time = now()?;
   let fields = [tlv("aels", &new), u32_("aelr", time)].concat();
+  let body = body::any_edit(revision, time, "mlcl", thing.kind, &thing.id(), &fields);
 
-  if let Err(e) = cli
-    .send_edit(&body::any_edit(
-      revision,
-      time,
-      "mlcl",
-      thing.kind,
-      &thing.id(),
-      &fields,
-    ))
-    .await
-  {
+  if let Err(e) = cli.send_edit(&body).await {
     run.finish(at, "failed, may or may not have been applied")?;
     return Err(e);
   }
 
-  let mut seen = Vec::new();
+  run.finish(at, "sent")?;
 
-  for attempt in 0..3 {
-    if attempt > 0 {
-      tokio::time::sleep(Duration::from_secs(2)).await;
+  Ok(at)
+}
+
+/// Read back the loves that were sent, each list once for all of its things.
+async fn confirm(cli: &StoreClient, run: &mut Run, sent: &[(Thing, usize)]) -> Result<()> {
+  let mut wrong = Vec::new();
+
+  for kind in [ALBUM, ARTIST, PLAYLIST, SONG] {
+    let mut open: Vec<_> = sent.iter().filter(|(t, _)| t.kind == kind).collect();
+    let mut seen = HashMap::new();
+
+    for attempt in 0..3 {
+      if open.is_empty() {
+        break;
+      }
+
+      if attempt > 0 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+      }
+
+      let nodes = cli.list(list_of(kind), None).await?;
+      seen = entries(&nodes)
+        .into_iter()
+        .map(|r| (own(r, key_code(kind)).to_vec(), own(r, "aels").to_vec()))
+        .collect::<HashMap<_, _>>();
+      let mut missing = Vec::new();
+
+      for one in open {
+        let (thing, at) = one;
+        let is = seen.get(&thing.key).cloned().unwrap_or_default();
+        let change = &mut run.entries[*at].changes[0];
+
+        if same("aels", &is, change.new.as_deref().unwrap_or_default()) {
+          change.after = Some(is);
+          run.finish(*at, "confirmed")?;
+        } else {
+          missing.push(one);
+        }
+      }
+
+      open = missing;
     }
 
-    let nodes = listing(cli, thing.kind).await?;
-    seen = thing
-      .row(&nodes)
-      .map(|r| own(r, "aels"))
-      .unwrap_or_default();
-
-    if same("aels", &seen, &new) {
-      run.entries[at].changes[0].after = Some(seen);
-      run.finish(at, "confirmed")?;
-      return Ok(());
+    for (thing, at) in open {
+      let is = love_name(seen.get(&thing.key).map_or(&[], Vec::as_slice));
+      let e = &run.entries[*at];
+      let want = love_name(e.changes[0].new.as_deref().unwrap_or_default());
+      wrong.push(format!(
+        "{} {:?} is {is}, not {want}",
+        kind_name(kind),
+        e.title
+      ));
+      run.finish(*at, &format!("sent, but it is {is}"))?;
     }
   }
 
-  run.finish(at, &format!("sent, but it is {}", love_name(&seen)))?;
-  bail!(fault!(
-    Unverified,
-    "the server said yes, but it is {}, not {}",
-    love_name(&seen),
-    love_name(&new)
-  ))
-}
-
-/// Turn the pins into `want`, one request at a time, and read them back.
-async fn send_pins(
-  cli: &StoreClient,
-  history: &Path,
-  items: &[Node],
-  old: &[Pin],
-  want: &[Pin],
-  e: Entry,
-) -> Result<()> {
-  let todo = steps(old, want);
-  log::info!("pins: {} -> {}", show(&pack(old)), show(&pack(want)));
-
-  let mut run = Run::begin(history, cli, items).await?;
-  let mut revision = cli.current_revision().await?;
   ensure!(
-    pins(cli).await?.0 == old,
+    wrong.is_empty(),
     fault!(
-      Changed,
-      "the pins were changed elsewhere meanwhile; nothing was sent. Run it again"
+      Unverified,
+      "the server said yes, but {}",
+      wrong.join(", and ")
     )
   );
 
-  let at = run.plan(e, revision)?;
+  Ok(())
+}
 
-  for step in &todo {
+/// Turn one list of pins into the other, one request at a time, and read them back.
+async fn send_pins(cli: &StoreClient, run: &mut Run, change: Pins) -> Result<()> {
+  let Pins { old, want, entry } = change;
+  log::info!("pins: {} -> {}", show(&pack(&old)), show(&pack(&want)));
+
+  let mut revision = cli.current_revision().await?;
+  let at = run.plan(entry, revision)?;
+
+  for step in &steps(&old, &want) {
     let time = now()?;
     match cli.send_edit(&encode(step, revision, time)?).await {
       Ok(reply) => revision = daap::find_u32(&reply, "musr").unwrap_or(revision),
@@ -566,7 +680,7 @@ async fn send_pins(
       tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    seen = pins(cli).await?.0;
+    seen = pins(cli).await?;
 
     if seen == want {
       break;
@@ -581,32 +695,41 @@ async fn send_pins(
       Unverified,
       "the pins are {}, not {}",
       show(&pack(&seen)),
-      show(&pack(want))
+      show(&pack(&want))
     ));
   }
 
-  run.finish(at, "confirmed")?;
-
-  Ok(())
+  run.finish(at, "confirmed")
 }
 
-/// Work out what loving, disliking or neither would change; None if it is so already. Read-only.
-pub async fn plan_love(
-  cli: &StoreClient,
-  items: &[Node],
-  item: Item,
-  love: Love,
-) -> Result<Option<Plan>> {
-  let t = find(cli, item, items).await?;
-  let changes = love_changes(&t.thing, own(&t.row, "aels"), vec![love.code()]);
-  let entry = Entry::new(
-    &format!("{LOVE} {}", kind_name(t.thing.kind)),
-    t.id,
-    &t.name,
-    changes,
+/// Work out what loving, disliking or neither would change.
+pub fn plan_love(shelf: Shelf<'_>, item: Item, love: Love) -> Result<Plan> {
+  let t = find(shelf, item)?;
+  let mut plan = Plan::default();
+  plan.love(
+    t.thing.clone(),
+    love_entry(&t.thing, t.id, &t.name, own(t.row, "aels"), &[love.code()]),
   );
 
-  Ok(love_plan(t.thing, entry))
+  Ok(plan)
+}
+
+fn love_entry(thing: &Thing, id: u32, name: &str, old: &[u8], new: &[u8]) -> Entry {
+  Entry::new(
+    &format!("{LOVE} {}", kind_name(thing.kind)),
+    id,
+    name,
+    love_changes(thing, old.to_vec(), new.to_vec()),
+  )
+}
+
+/// What the love of something is; None if it is not in the library.
+pub fn love_of(shelf: Shelf<'_>, item: Item) -> Option<Love> {
+  let row = find(shelf, item).ok()?.row;
+
+  Some(Love::from_code(
+    own(row, "aels").last().copied().unwrap_or(0).into(),
+  ))
 }
 
 /// The pins as they would be after `action` on `thing`. `name` is what it is called.
@@ -643,19 +766,154 @@ fn arrange(
   Ok(want)
 }
 
-/// Work out what pinning, unpinning or moving a pin would change; None if nothing. Read-only.
-pub async fn plan_pin(
-  cli: &StoreClient,
-  items: &[Node],
-  item: Item,
-  action: PinAction,
-) -> Result<Option<Plan>> {
-  let t = find(cli, item, items).await?;
-  let (old, most) = pins(cli).await?;
-  let want = arrange(&old, most, &t.thing, &t.name, action)?;
-  let entry = Entry::new(&format!("pins: {}", action.name()), t.id, &t.name, vec![]);
+/// The pins as others may see them. One that cannot be read is among them, without its item.
+pub fn shown(shelf: Shelf<'_>) -> Vec<crate::Pin> {
+  entries(&shelf.marks.pins)
+    .into_iter()
+    .map(|r| {
+      let kind = own(r, "mikd").first().copied().unwrap_or(0);
+      let thing = Thing {
+        kind,
+        key: own(r, key_code(kind)).to_vec(),
+      };
 
-  Ok(pins_plan(old, want, entry))
+      crate::Pin {
+        item: item(&thing, shelf.songs),
+        tap: own(r, "ajtp").last().and_then(|t| Tap::from_code(*t)),
+      }
+    })
+    .collect()
+}
+
+/// Work out what pinning, unpinning or moving a pin would change.
+pub fn plan_pin(shelf: Shelf<'_>, item: Item, action: PinAction) -> Result<Plan> {
+  let t = find(shelf, item)?;
+  let (old, most) = shelf.pins()?;
+  let want = arrange(&old, most, &t.thing, &t.name, action)?;
+  let entry = Entry::new(&format!("{PINS}: {}", action.name()), t.id, &t.name, vec![]);
+
+  let mut plan = Plan::default();
+  plan.arrange(old, want, entry);
+
+  Ok(plan)
+}
+
+/// Work out how to give everything the love, and the library the pins, that it had in `then`. What
+/// is no longer in the library is left out, and what is new since is left alone.
+pub fn restore(shelf: Shelf<'_>, then: Shelf<'_>) -> Result<Plan> {
+  let mut plan = Plan::default();
+  let was = then.pins()?.0;
+  let (is, _) = shelf.pins()?;
+  let rows = [ALBUM, ARTIST, PLAYLIST, SONG].map(|kind| (kind, shelf.rows(kind)));
+
+  for (kind, now) in &rows {
+    let kind = *kind;
+    // Albums and artists are known by one of their songs.
+    let songs: HashMap<&[u8], &[u8]> = match kind {
+      ALBUM | ARTIST => entries(shelf.songs)
+        .into_iter()
+        .map(|r| (own(r, key_code(kind)), own(r, "miid")))
+        .collect(),
+      _ => HashMap::new(),
+    };
+
+    for row in entries(then.list(kind)) {
+      let key = own(row, key_code(kind));
+      let thing = Thing {
+        kind,
+        key: key.to_vec(),
+      };
+      let id = match kind {
+        ALBUM | ARTIST => songs.get(key).copied().unwrap_or_default(),
+        _ => key,
+      };
+      let id = id.try_into().map_or(0, u32::from_be_bytes);
+      let was = Love::from_code(own(row, "aels").last().copied().unwrap_or(0).into());
+      let entry = |is: &[u8]| love_entry(&thing, id, &title(row, kind), is, &[was.code()]);
+
+      match now.get(key) {
+        Some(is) if !is_folder(is, kind) => plan.love(thing.clone(), entry(own(is, "aels"))),
+        None if was != Love::Neither => {
+          plan.leave(entry(&[]), "it is no longer in the library");
+        }
+        _ => {}
+      }
+    }
+  }
+
+  let there = |p: &Pin| {
+    let rows = rows.iter().find(|(kind, _)| *kind == p.thing.kind);
+    match rows {
+      Some((_, rows)) => rows.contains_key(&p.thing.key[..]),
+      // Of a kind that cannot be looked up: it stays if it is there.
+      None => is.iter().any(|x| x.thing == p.thing),
+    }
+  };
+  let (want, lost): (Vec<Pin>, Vec<Pin>) = was.into_iter().partition(there);
+
+  for pin in lost {
+    let name = pin
+      .thing
+      .row(then.list(pin.thing.kind))
+      .map(|r| title(r, pin.thing.kind))
+      .unwrap_or_else(|| pin.thing.show());
+    let what = format!("{PINS}: {}", kind_name(pin.thing.kind));
+    plan.leave(
+      Entry::new(&what, 0, &name, vec![]),
+      "it is no longer in the library",
+    );
+  }
+
+  plan.arrange(
+    is,
+    want,
+    Entry::new(&format!("{PINS}: restore"), 0, "Pins", vec![]),
+  );
+
+  Ok(plan)
+}
+
+/// Where the loves of albums, artists and playlists, and the pins, differ. Those of songs are among
+/// their fields.
+pub fn compare(old: &Marks, new: &Marks) -> Vec<String> {
+  let mut out = Vec::new();
+
+  for (kind, a, b) in [
+    (ALBUM, &old.albums, &new.albums),
+    (ARTIST, &old.artists, &new.artists),
+    (PLAYLIST, &old.playlists, &new.playlists),
+  ] {
+    let now: HashMap<&[u8], &[Node]> = entries(b)
+      .into_iter()
+      .map(|r| (own(r, key_code(kind)), r))
+      .collect();
+
+    for row in entries(a) {
+      let Some(then) = now.get(own(row, key_code(kind))) else {
+        continue;
+      };
+      let (x, y) = (own(row, "aels"), own(then, "aels"));
+
+      if !same("aels", x, y) {
+        out.push(format!(
+          "{} {:?}: {} -> {}",
+          kind_name(kind),
+          title(row, kind),
+          love_name(x),
+          love_name(y)
+        ));
+      }
+    }
+  }
+
+  let (a, b) = (old.pinned(), new.pinned());
+
+  if a != b {
+    let words = |pins: Option<Vec<Pin>>| pins.map_or("unknown".into(), |p| show(&pack(&p)));
+    out.push(format!("pins: {} -> {}", words(a), words(b)));
+  }
+
+  out
 }
 
 /// The love, and the server's id of the thing, which stays as it is.
@@ -684,73 +942,74 @@ pub fn wrote(entries: &[Entry]) -> bool {
     .any(|e| e.what.starts_with(LOVE) || e.what.starts_with(PINS))
 }
 
-/// Work out how to take back a run of this module; each has one write. None if it is taken back
-/// already. Read-only.
-pub async fn undo(
-  cli: &StoreClient,
-  id: &str,
-  entries: &[Entry],
-  force: bool,
-) -> Result<Option<Plan>> {
+/// Work out how to take back writes of run `id`. What was changed since is left alone, unless
+/// forced.
+pub fn undo(shelf: Shelf<'_>, id: &str, entries: &[Entry], force: bool) -> Result<Plan> {
   let damaged = || fault!(Storage, "run {id} is damaged");
-  let e = entries.first().ok_or_else(damaged)?;
-  let mut undone = Entry::new(&e.what, e.song, &e.title, vec![]);
+  let mut plan = Plan::default();
 
-  undone.undoes = Some(format!("{id}:{}", e.n));
+  for e in entries.iter().rev() {
+    let mut undone = Entry::new(&e.what, e.song, &e.title, vec![]);
+    undone.undoes = Some(format!("{id}:{}", e.n));
 
-  let change = e.changes.first().ok_or_else(damaged)?;
-  let new = change.new.as_deref().unwrap_or_default();
+    let change = e.changes.first().ok_or_else(damaged)?;
+    let new = change.new.as_deref().unwrap_or_default();
 
-  if e.what.starts_with(PINS) {
-    let (was, meant) = (
-      unpack(&change.old).ok_or_else(damaged)?,
-      unpack(new).ok_or_else(damaged)?,
-    );
-    let (is, _) = pins(cli).await?;
-    ensure!(
-      is == meant || is == was || force,
-      fault!(
-        Invalid,
-        "the pins were changed after this write: they are {}. Force it to put the old ones back anyway",
-        show(&pack(&is))
-      )
-    );
-    return Ok(pins_plan(is, was, undone));
+    if e.what.starts_with(PINS) {
+      let was = unpack(&change.old).ok_or_else(damaged)?;
+      let meant = unpack(new).ok_or_else(damaged)?;
+      let (is, _) = shelf.pins()?;
+
+      if is == meant || is == was || force {
+        plan.arrange(is, was, undone);
+      } else {
+        undone.changes = vec![change.clone()];
+        let is = show(&pack(&is));
+        plan.leave(
+          undone,
+          format!("the pins were changed after this write: they are {is}"),
+        );
+      }
+
+      continue;
+    }
+
+    let kind = [PLAYLIST, SONG, ARTIST, ALBUM]
+      .into_iter()
+      .find(|k| e.what.ends_with(kind_name(*k)))
+      .ok_or_else(damaged)?;
+    let thing = Thing {
+      kind,
+      key: e.changes.get(1).ok_or_else(damaged)?.old.clone(),
+    };
+    let old = if same("aels", &change.old, &[]) {
+      vec![0]
+    } else {
+      change.old.clone()
+    };
+
+    let Some(row) = thing.row(shelf.list(kind)) else {
+      undone.changes = love_changes(&thing, new.to_vec(), old);
+      plan.leave(undone, "it is no longer in the library");
+      continue;
+    };
+
+    let is = own(row, "aels").to_vec();
+    let ours = same("aels", &is, new) || same("aels", &is, &change.old);
+    let word = love_name(&is);
+    undone.changes = love_changes(&thing, is, old);
+
+    if ours || force {
+      plan.love(thing, undone);
+    } else {
+      plan.leave(
+        undone,
+        format!("it is now {word}, changed after this write"),
+      );
+    }
   }
 
-  let kind = [1, 2, 6, 7]
-    .into_iter()
-    .find(|k| e.what.ends_with(kind_name(*k)))
-    .ok_or_else(damaged)?;
-  let thing = Thing {
-    kind,
-    key: e.changes.get(1).ok_or_else(damaged)?.old.clone(),
-  };
-
-  let nodes = listing(cli, kind).await?;
-  let row = thing
-    .row(&nodes)
-    .ok_or_else(|| fault!(NotFound, "{:?} is no longer in the library", e.title))?;
-  let is = own(row, "aels");
-
-  ensure!(
-    same("aels", &is, new) || same("aels", &is, &change.old) || force,
-    fault!(
-      Invalid,
-      "{:?} is now {}, changed after this write; forcing puts the old value back anyway",
-      e.title,
-      love_name(&is)
-    )
-  );
-
-  let old = if same("aels", &change.old, &[]) {
-    vec![0]
-  } else {
-    change.old.clone()
-  };
-
-  undone.changes = love_changes(&thing, is, old);
-  Ok(love_plan(thing, undone))
+  Ok(plan)
 }
 
 #[cfg(test)]

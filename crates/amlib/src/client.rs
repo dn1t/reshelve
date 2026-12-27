@@ -2,21 +2,21 @@
 
 use crate::error::{Error, InRun, Result, fault};
 use crate::history::{History, RunId, Undo};
-use crate::library::{Item, Library, SongId};
+use crate::library::{Library, SongId};
 use crate::net::catalog::{self, Catalog};
 use crate::net::client::{self as store, StoreClient, Track, Watcher};
 use crate::net::courier::{self, Courier, Identity, Image};
+use crate::ops::backup::Backup;
 use crate::ops::edits::Sending;
 use crate::ops::link::Linker;
-use crate::ops::marks::{self, Tap};
-use crate::ops::{artwork, import};
+use crate::ops::{artwork, backup, import};
 use crate::plan::{Outcome, Plan, Planner, Progress};
 use crate::signer::{Signer, Signing};
 use crate::upload::{MusicFiles, UploadOptions};
 use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
@@ -170,10 +170,61 @@ impl Client {
     }
   }
 
-  /// Read all songs and playlists. With many thousand songs this takes some seconds.
+  /// Read everything. With many thousand songs this takes some seconds; [`refresh`](Self::refresh)
+  /// is faster for one that was read before.
   pub async fn library(&self) -> Result<Library> {
     self
       .task(|shared| async move { Library::read(&shared.store).await })
+      .await
+  }
+
+  /// The library as it is now, asking Apple only for what changed since `library` was read. That can
+  /// be one [from a folder](Library::open), to start a program without reading everything.
+  ///
+  /// [`Library::differences`] says what changed.
+  ///
+  /// Apple changes a few facts of its own without telling, such as whether a song has timed lyrics.
+  /// So read everything with [`library`](Self::library) now and then; [`Library::read_whole`] says
+  /// when that was. [`watch`](Self::watch) does it by itself.
+  pub async fn refresh(&self, library: &Library) -> Result<Library> {
+    let library = library.clone();
+
+    self
+      .task(|shared| async move { library.refresh(&shared.store).await })
+      .await
+  }
+
+  /// Look for changes again and again, beginning with those since `library` was read.
+  pub fn watch(&self, library: Library) -> Watch {
+    Watch {
+      client: self.clone(),
+      library,
+      every: Duration::from_secs(15),
+      whole_every: Duration::from_secs(24 * 60 * 60),
+      looked: None,
+    }
+  }
+
+  /// Save the library into a new folder, with a copy of every cover and all lyrics of your own.
+  /// [`Library::open`] reads it.
+  ///
+  /// The files are in `covers` and `lyrics`, each named after its SHA-256, which is what
+  /// [`Song::cover`](crate::Song::cover) and [`Song::lyrics`](crate::Song::lyrics) say. Apple's own
+  /// are not among them, neither are photos of playlists, and **neither is the audio**.
+  ///
+  /// It says which files are missing, if any, and goes on without them.
+  pub async fn backup(&self, library: &Library, dir: impl Into<PathBuf>) -> Result<Backup> {
+    let (library, dir) = (library.clone(), dir.into());
+
+    self
+      .task(|shared| async move {
+        std::fs::create_dir(&dir)
+          .with_context(|| format!("making the new folder {}", dir.display()))?;
+        // The lists go in first, as nothing else may be in the folder then.
+        library.save(&dir)?;
+
+        backup::files(&shared.store, library.items(), &dir).await
+      })
       .await
   }
 
@@ -295,27 +346,6 @@ impl Client {
       .await
   }
 
-  /// What is pinned to the top of the library, in order.
-  pub async fn pins(&self, library: &Library) -> Result<Vec<Pin>> {
-    let library = library.clone();
-
-    self
-      .task(|shared| async move {
-        let (pins, _) = marks::pins(&shared.store).await?;
-
-        Ok(
-          pins
-            .iter()
-            .map(|p| Pin {
-              item: marks::item(&p.thing, library.items()),
-              tap: Tap::from_code(p.tap),
-            })
-            .collect(),
-        )
-      })
-      .await
-  }
-
   /// Compare a [matched](crate::Source::Matched) song with the one of Apple's catalog that plays
   /// in its place. None for any other song.
   pub async fn check_match(&self, library: &Library, song: SongId) -> Result<Option<MatchCheck>> {
@@ -340,14 +370,100 @@ impl std::fmt::Debug for Client {
   }
 }
 
-/// Something pinned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Pin {
-  /// None if it is not in the library that was read.
-  pub item: Option<Item>,
-  /// What a tap on it does, if this crate knows it.
-  pub tap: Option<Tap>,
+/// Looks for changes of a library. [`Client::watch`] makes one.
+///
+/// Apple does not tell programs about changes, so this asks, which costs one small request each time
+/// while nothing changes.
+///
+/// ```no_run
+/// # async fn example(client: amlib::Client) -> amlib::Result<()> {
+/// let library = client.library().await?;
+/// let mut watch = client.watch(library.clone());
+/// let mut old = library;
+///
+/// loop {
+///   let new = watch.next().await?;
+///   println!("{}", old.differences(&new)?.join("\n"));
+///   old = new;
+/// }
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct Watch {
+  client: Client,
+  library: Library,
+  every: Duration,
+  whole_every: Duration,
+  /// When it last looked.
+  looked: Option<Instant>,
+}
+
+impl Watch {
+  /// How long to wait between two looks; 15 seconds if not set. Much less is not kind to Apple.
+  pub fn every(mut self, time: Duration) -> Self {
+    self.every = time;
+    self
+  }
+
+  /// How long to go on with changes only before everything is read again; a day if not set. See
+  /// [`Client::refresh`].
+  pub fn whole_every(mut self, time: Duration) -> Self {
+    self.whole_every = time;
+    self
+  }
+
+  /// The library as it was last seen.
+  pub fn library(&self) -> &Library {
+    &self.library
+  }
+
+  /// Wait until the library changes, and give the new one. The first look is at once, and that is
+  /// also what gives a library from a folder back [refreshed](Client::refresh).
+  ///
+  /// The new library can have the same content as the old one: Apple counts some changes that it does
+  /// not show.
+  ///
+  /// It can be called again after an error, such as when there was no network, and then waits
+  /// before it looks. Dropping the future loses nothing.
+  pub async fn next(&mut self) -> Result<Library> {
+    loop {
+      let left = self
+        .looked
+        .map_or(Duration::ZERO, |t| self.every.saturating_sub(t.elapsed()));
+
+      if !left.is_zero() {
+        self
+          .client
+          .task(move |_| async move {
+            tokio::time::sleep(left).await;
+            Ok(())
+          })
+          .await?;
+      }
+
+      self.looked = Some(Instant::now());
+
+      let had = self.library.clone();
+      let old = had
+        .read_whole()
+        .is_none_or(|t| t.elapsed().is_ok_and(|age| age >= self.whole_every));
+      let now = self
+        .client
+        .task(move |shared| async move {
+          match old {
+            true => had.reread(&shared.store).await,
+            false => had.refresh(&shared.store).await,
+          }
+        })
+        .await?;
+
+      let before = std::mem::replace(&mut self.library, now.clone());
+
+      if !now.is_still(&before) {
+        return Ok(now);
+      }
+    }
+  }
 }
 
 /// What a matched song was matched to.

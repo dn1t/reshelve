@@ -316,7 +316,8 @@ pub struct Removal {
   /// The run that added them.
   id: String,
   force: bool,
-  revision: u32,
+  /// Where the library stands: the removal is refused at any other revision.
+  pub revision: u32,
   items: Vec<Node>,
   lists: Vec<Node>,
   /// Id, title, and number in the journal of that run.

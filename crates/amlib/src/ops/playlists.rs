@@ -19,6 +19,7 @@ use crate::ops::edits::Listing;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::plan::Stage;
 use crate::playlist::{Color, DrawnCover, Playlist, PlaylistKind};
+use crate::smart::SmartRules;
 use crate::wire::body;
 use crate::wire::daap::{self, Node, container, tlv, u8_, u32_};
 use anyhow::{Context, Result, bail, ensure};
@@ -102,6 +103,7 @@ pub fn list(nodes: &[Node]) -> Result<Vec<Playlist>> {
         },
         folder: Some(l.folder()).filter(|f| *f != 0).map(PlaylistId),
         songs: l.songs().into_iter().map(SongId).collect(),
+        rules: l.rules(),
         public: l.public(),
         editable: l.own,
       })
@@ -126,10 +128,9 @@ pub enum Action {
   CreateFolder {
     name: String,
   },
-  /// A smart playlist of the songs whose title contains the text.
   CreateSmart {
     name: String,
-    title_contains: String,
+    rules: SmartRules,
   },
   /// A playlist or an empty folder. Its songs stay in the library.
   Delete(u32),
@@ -158,8 +159,8 @@ pub enum Action {
   SetPhoto(u32, Image),
   /// Take a photo off; the server draws a cover of its own.
   RemovePhoto(u32),
-  /// Replace all rules of a smart playlist with "title contains".
-  SetRule(u32, String),
+  /// Replace all rules of a smart playlist.
+  SetRules(u32, SmartRules),
   /// Others can see it: on the profile, by link and in search.
   Publish(u32),
   Unpublish(u32),
@@ -214,6 +215,12 @@ impl List {
 
   fn songs(&self) -> Vec<u32> {
     ids(&self.get("mida"))
+  }
+
+  fn rules(&self) -> Option<SmartRules> {
+    (self.kind == SMART)
+      .then(|| rules_in(&self.get("aePD")))
+      .flatten()
   }
 
   fn set(&mut self, code: &str, bytes: &[u8]) {
@@ -399,26 +406,13 @@ impl Op {
   }
 }
 
-const TEXT_AT: usize = 192;
-
-/// The rules "title contains <text>", as the Windows app writes them: a binary property list of the
-/// criteria (`SLst`) and the options (112 bytes: live updating on, limit off). Other rules were not recorded.
-fn title_contains(text: &str) -> Result<Vec<u8>> {
-  let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+/// Rules as the Windows app writes them: a binary property list of the criteria and the options.
+fn rule_data(rules: &SmartRules) -> Result<Vec<u8>> {
+  let (filter, info) = rules.encode()?;
   ensure!(
-    !text.is_empty() && text.len() <= 510,
-    fault!(Invalid, "a rule needs 1 to 255 characters")
+    filter.len() < 60_000,
+    fault!(Invalid, "these are too many rules for one smart playlist")
   );
-  let mut filter = vec![0u8; TEXT_AT];
-  filter[..12].copy_from_slice(b"SLst\0\x01\0\x01\0\0\0\x01"); // 1 rule
-  filter[139] = 2; // the title
-  filter[140..144].copy_from_slice(&[1, 0, 0, 2]); // text, contains
-  filter[188..].copy_from_slice(&(text.len() as u32).to_be_bytes());
-  filter.extend(text);
-
-  let mut info = vec![0u8; 112];
-  info[..12].copy_from_slice(&[1, 1, 0, 3, 0, 0, 0, 2, 0, 0, 0, 25]);
-  info[19] = 7;
 
   let data = |b: &[u8]| -> Vec<u8> {
     match b.len() {
@@ -487,22 +481,25 @@ fn binary_plist(objects: &[Vec<u8>]) -> Vec<u8> {
   out
 }
 
-/// The text of a rule `title_contains` wrote; None for any other rules.
-fn rule_text(rules: &[u8]) -> Option<String> {
-  let start = rules.windows(4).position(|w| w == b"SLst")?;
-  let n = u32::from_be_bytes(rules.get(start + 188..start + TEXT_AT)?.try_into().ok()?) as usize;
-  let text = rules.get(start + TEXT_AT..start + TEXT_AT + n)?;
-  let text = String::from_utf16(
-    &text
-      .as_chunks::<2>()
-      .0
-      .iter()
-      .map(|c| u16::from_be_bytes(*c))
-      .collect::<Vec<_>>(),
-  )
-  .ok()?;
+/// The rules in this data; None if `SmartRules` would not write them just so.
+fn rules_in(data: &[u8]) -> Option<SmartRules> {
+  // Both parts are data objects: a mark, the length, the bytes.
+  let at = data.windows(4).position(|w| w == b"SLst")?;
+  let (from, length) = match data.get(at.checked_sub(4)?..at)? {
+    [_, 0x4f, 0x10, n] => (at - 3, usize::from(*n)),
+    [0x4f, 0x11, a, b] => (at - 4, usize::from(u16::from_be_bytes([*a, *b]))),
+    _ => return None,
+  };
 
-  (title_contains(&text).ok()? == rules).then_some(text)
+  let filter = data.get(at..at + length)?;
+  let info = [&data[..from], &data[at + length..]]
+    .into_iter()
+    .find_map(|part| {
+      let at = part.windows(3).position(|w| w == [0x4f, 0x10, 112])?;
+      part.get(at + 3..at + 115)
+    })?;
+
+  SmartRules::decode(filter, info)
 }
 
 pub fn field_name(code: &str) -> Option<&'static str> {
@@ -524,11 +521,9 @@ pub fn show(code: &str, bytes: &[u8]) -> Option<String> {
     "aePs" => Some(format!("column {}", bytes.first().unwrap_or(&0))),
     COVER if !empty => Some(drawn(bytes)),
     "aePr" => Some(if empty { "normal" } else { "reversed" }.into()),
-    "aePD" if !empty => Some(
-      rule_text(bytes).map_or(format!("{} bytes of rules", bytes.len()), |t| {
-        format!("title contains {t:?}")
-      }),
-    ),
+    "aePD" if !empty => {
+      Some(rules_in(bytes).map_or(format!("{} bytes of rules", bytes.len()), |r| r.to_string()))
+    }
     _ => None,
   }
 }
@@ -897,10 +892,9 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
       (Op::Create(row.clone()), whole(CREATED, 0, name, &[], &row))
     }
     Action::CreateFolder { name } => creation(name, FOLDER, time, None)?,
-    Action::CreateSmart {
-      name,
-      title_contains: text,
-    } => creation(name, SMART, time, Some(leaf("aePD", title_contains(text)?)))?,
+    Action::CreateSmart { name, rules } => {
+      creation(name, SMART, time, Some(leaf("aePD", rule_data(rules)?)))?
+    }
     Action::Delete(id) => deletion(lib.deletable(*id)?),
     Action::Rename(id, name) => setting(lib.editable(*id)?, "minm", a_name(name)?),
     Action::Describe(id, text) => {
@@ -994,13 +988,21 @@ fn wanted(action: &Action, lib: &Library, time: u32) -> Result<(Op, Entry)> {
       );
       setting(l, COVER, recipe(typed)?)
     }
-    Action::SetRule(id, text) => {
+    Action::SetRules(id, rules) => {
       let l = sortable(lib, *id)?;
       ensure!(
         l.kind == SMART,
         fault!(Invalid, "{:?} is not a smart playlist", l.name())
       );
-      setting(l, "aePD", title_contains(text)?)
+      ensure!(
+        l.rules().is_some() || l.get("aePD").is_empty(),
+        fault!(
+          Invalid,
+          "{:?} has rules of a kind that cannot be read here, so they are left alone; make a new smart playlist instead",
+          l.name()
+        )
+      );
+      setting(l, "aePD", rule_data(rules)?)
     }
     Action::Publish(id) => {
       let l = sortable(lib, *id)?;
@@ -1076,6 +1078,11 @@ enum Work {
 }
 
 impl Plan {
+  /// Send it at this revision, where the library has the same content.
+  pub fn at(&mut self, revision: u32) {
+    self.lib.revision = revision;
+  }
+
   /// Whether applying this lets others see something.
   pub fn makes_public(&self) -> bool {
     matches!(&self.work, Work::Steps(ops) if ops.iter().any(|op| matches!(op, Op::Set(_, PUBLIC, v) if v == &[1])))
@@ -1933,6 +1940,7 @@ pub fn changed_without(song: u32, old: &[Node], new: &[Node]) -> Result<Vec<Stri
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::smart::{NumberField, NumberMatch, Rule, TextField, TextMatch};
 
   // Bodies the Windows app sent, whole.
   const MADE: &str = "6d656261000000a16d737463000000046b2d5b916d6c696400000004000000006d7573720000000401312ddd6d696b6400000001016d6c636c0000006c6d6c6974000000646d696e6d000000065a5a204f6e65616a4152000000137b202276657273696f6e223a22302e3122207d6d656961000000046b2d5b636165504b00000001016165507300000001086165507200000001006d6964610000000c6d696964000000040ae68832";
@@ -2037,7 +2045,11 @@ mod tests {
   #[test]
   fn rules_match_the_recording() {
     let sha = |b: &[u8]| daap::hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref());
-    let rules = |t: &str| title_contains(t).unwrap();
+    let titled = |t: &str| {
+      let rule = Rule::Text(TextField::Title, TextMatch::Contains(t.into()));
+      SmartRules::all([rule])
+    };
+    let rules = |t: &str| rule_data(&titled(t)).unwrap();
     assert_eq!(
       sha(&rules("Test Tone 4")),
       "d78ef22f7d526592b2618c8b8217bcdd4e1709fdd13a700b74cbbf89e294b100"
@@ -2061,15 +2073,16 @@ mod tests {
     );
 
     for text in ["é", "노래 🎵", &"x".repeat(255)] {
-      assert_eq!(rule_text(&rules(text)).as_deref(), Some(text));
+      assert_eq!(rules_in(&rules(text)), Some(titled(text)));
     }
-
-    assert!(title_contains("").is_err() && title_contains(&"x".repeat(256)).is_err());
 
     let mut other = rules("abc");
     let at = other.windows(4).position(|w| w == b"SLst").unwrap() + 139;
     other[at] = 4; // the artist
-    assert_eq!(rule_text(&other), None);
+    assert_eq!(show("aePD", &other).unwrap(), r#"artist contains "abc""#);
+    other[at] = 0x99;
+    assert_eq!(rules_in(&other), None);
+    assert_eq!(show("aePD", &other).unwrap(), "427 bytes of rules");
   }
 
   fn listing(songs: &[u32]) -> Vec<Node> {
@@ -2145,6 +2158,31 @@ mod tests {
     assert_eq!(sent(Action::RemoveSongs(9, vec![1])), [2]);
     assert!(wanted(&Action::AddSongs(9, vec![1]), &library(&[1, 2]), 0).is_err());
     assert!(wanted(&Action::RemoveSongs(9, vec![1, 2]), &library(&[1, 2]), 0).is_err());
+  }
+
+  #[test]
+  fn rules_that_cannot_be_read_stay() {
+    let rule = |year| Rule::Number(NumberField::Year, NumberMatch::Above(year));
+    let mut data = rule_data(&SmartRules::all([rule(1990)])).unwrap();
+    let mut lib = library(&[1]);
+    lib.lists[0].kind = SMART;
+    lib.lists[0].set("aePD", &data);
+
+    let set = Action::SetRules(9, SmartRules::any([rule(2000), rule(2010)]));
+    let (_, entry) = wanted(&set, &lib, 0).unwrap();
+    assert_eq!(
+      entry.words(),
+      (
+        "year is above 1990".into(),
+        "year is above 2000 or year is above 2010".into()
+      )
+    );
+
+    // A group of rules has something where a plain rule has zeros.
+    let at = data.windows(4).position(|w| w == b"SLst").unwrap() + 150;
+    data[at] = 1;
+    lib.lists[0].set("aePD", &data);
+    assert!(wanted(&set, &lib, 0).is_err());
   }
 
   #[test]

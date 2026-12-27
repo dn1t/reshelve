@@ -48,8 +48,8 @@ impl FromStr for RunId {
 /// The folder that every write is recorded in, before it is sent.
 ///
 /// Each run has the library as it was before, and a list of its writes. Copies of the covers that
-/// were sent are there too, since Apple gives none back. All of it is private to the account, and
-/// without it nothing can be undone.
+/// were sent are there too, to put them back from. All of it is private to the account, and without
+/// it nothing can be undone.
 #[derive(Clone, Debug)]
 pub struct History {
   root: PathBuf,
@@ -99,8 +99,8 @@ impl History {
     Ok(run.ok_or_else(|| fault!(NotFound, "there is no run {id}"))?)
   }
 
-  /// The copy of a song's [own cover](Cover::Own), if it was sent from here. Apple has no known way
-  /// to get such a picture back.
+  /// The copy of a song's [own cover](Cover::Own), if it was sent from here. For the others, see
+  /// [`Client::backup`](crate::Client::backup).
   pub fn cover(&self, cover: &Cover) -> Option<PathBuf> {
     match cover {
       Cover::Own(sha256) => journal::cover(&self.root, sha256.as_bytes()),
@@ -109,7 +109,8 @@ impl History {
   }
 
   /// The library as it was before a run, to look at or to
-  /// [restore](crate::Edit::restore) fields from.
+  /// [restore](crate::Edit::restore) fields from. It lacks the loves of albums, artists and
+  /// playlists, and the pins.
   pub fn before(&self, id: &RunId) -> Result<Library> {
     Library::open(self.root.join(id.as_str()))
   }

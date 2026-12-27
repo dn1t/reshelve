@@ -1,9 +1,11 @@
-//! The public API against a small server that behaves like Apple's, as far as edits of songs go.
+//! The public API against a small server that behaves like Apple's, as far as it is needed here.
 
 use amlib::{
-  Client, Edit, Endpoints, ErrorKind, Field, Headers, Library, Love, Progress, Risk, Signer,
-  SongId, Stage, State, Undo, Value,
+  Client, Cover, Edit, Endpoints, ErrorKind, Field, Headers, Item, Library, Love, NewPlaylist,
+  NumberField, NumberMatch, Pick, PinAction, Progress, Risk, Rule, Signer, SmartRules, SongId,
+  Stage, State, Tap, Undo, Value,
 };
+use std::collections::HashMap;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,6 +43,18 @@ type Song = Vec<(String, Vec<u8>)>;
 struct Shelf {
   revision: u32,
   songs: Vec<Song>,
+  /// The revision that a song was last changed at.
+  changed: HashMap<Vec<u8>, u32>,
+  /// The songs that are gone, and since when.
+  gone: Vec<(Vec<u8>, u32)>,
+  /// The one album there is: its love.
+  album: u8,
+  /// Album and artist pins: their kind and tap.
+  pins: Vec<(u8, u8)>,
+  /// The user's own files, by their SHA-256.
+  files: HashMap<String, Vec<u8>>,
+  /// Everything that was asked for, without edits.
+  asked: Vec<String>,
   edits: usize,
   /// How long to think about an edit.
   delay: Duration,
@@ -70,6 +84,8 @@ impl Apple {
           ("minm".into(), title.as_bytes().to_vec()),
           ("asar".into(), b"A".to_vec()),
           ("asal".into(), b"Alb".to_vec()),
+          ("ajAi".into(), b"l.1".to_vec()),
+          ("arid".into(), b"r.1".to_vec()),
           ("aeCM".into(), vec![3]),
         ]
       })
@@ -80,6 +96,12 @@ impl Apple {
       state: Arc::new(Mutex::new(Shelf {
         revision: 5,
         songs,
+        changed: HashMap::new(),
+        gone: Vec::new(),
+        album: 0,
+        pins: Vec::new(),
+        files: HashMap::new(),
+        asked: Vec::new(),
         edits: 0,
         delay: Duration::ZERO,
       })),
@@ -123,7 +145,8 @@ impl Apple {
 
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    assert!(signed, "every request has to be signed: {first}");
+    let own_file = first.starts_with("GET /blob/");
+    assert_eq!(signed, !own_file, "only Apple gets a signature: {first}");
 
     let reply = self.reply(&first, &body);
     let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", reply.len());
@@ -139,30 +162,151 @@ impl Apple {
     }
 
     let mut state = self.state.lock().unwrap();
+    let asked = request.split(' ').nth(1).unwrap();
+
+    if !request.contains("/edit") {
+      state.asked.push(asked.rsplit('/').next().unwrap().into());
+    }
 
     if request.contains("/update") {
       return tlv("mupd", &[ok, number("musr", state.revision)].concat());
     }
 
+    let since = asked.split_once("&delta=").map(|(_, n)| n.parse().unwrap());
+    let list = |rows: Vec<Vec<u8>>, gone: Vec<Vec<u8>>| {
+      let parts = [
+        ok.clone(),
+        tlv("muty", &[since.is_some().into()]),
+        number("mtco", rows.len() as u32),
+        tlv("mudl", &gone.concat()),
+        tlv("mlcl", &rows.concat()),
+      ];
+
+      tlv("adbs", &parts.concat())
+    };
+
     if request.contains("/items") {
-      let rows = state.songs.iter().map(|song| {
+      let new = |id: &Vec<u8>| {
+        since.is_none_or(|had: u32| state.changed.get(id).is_some_and(|at| *at > had))
+      };
+      let rows = state.songs.iter().filter(|s| new(&s[0].1)).map(|song| {
         let fields: Vec<Vec<u8>> = song.iter().map(|(code, v)| tlv(code, v)).collect();
         tlv("mlit", &fields.concat())
       });
-      let rows = tlv("mlcl", &rows.collect::<Vec<_>>().concat());
+      let gone = state.gone.iter();
+      let gone = gone.filter(|(_, at)| since.is_some_and(|had| *at > had));
 
-      return tlv("adbs", &[ok, rows].concat());
+      return list(
+        rows.collect(),
+        gone.map(|(id, _)| tlv("miid", id)).collect(),
+      );
     }
 
-    if request.contains("/containers") || request.contains("/groups") {
-      return tlv("aply", &[ok, number("mtco", 0), tlv("mlcl", b"")].concat());
+    if request.contains("groupType=albums") {
+      let album = [
+        tlv("ajAi", b"l.1"),
+        tlv("asal", b"Alb"),
+        tlv("aels", &[state.album]),
+      ];
+
+      return list(vec![tlv("mlit", &album.concat())], vec![]);
+    }
+
+    if request.contains("groupType=artists") {
+      let artist = [tlv("arid", b"r.1"), tlv("asar", b"A")];
+      return list(vec![tlv("mlit", &artist.concat())], vec![]);
+    }
+
+    if request.contains("/containers") {
+      return list(vec![], vec![]);
+    }
+
+    if request.contains("/pins") {
+      let pins = state.pins.iter().map(|(kind, tap)| {
+        let id = match kind {
+          7 => tlv("ajAi", b"l.1"),
+          _ => tlv("arid", b"r.1"),
+        };
+        tlv(
+          "mlit",
+          &[id, tlv("mikd", &[*kind]), number("ajtp", (*tap).into())].concat(),
+        )
+      });
+      let count = number("mtco", state.pins.len() as u32);
+      let pins = tlv("mbcl", &pins.collect::<Vec<_>>().concat());
+
+      return tlv("ajnr", &[ok, count, number("mmtc", 6), pins].concat());
+    }
+
+    if let Some(ask) = asked.split_once("/extra_data/").map(|(_, ask)| ask) {
+      let (code, name) = match ask {
+        "cloud-artwork-info" => ("aeCT", "full-url"),
+        _ => ("aeCt", "text-url"),
+      };
+      let wanted = elements(&elements(body)[0].1);
+      let rows = elements(&wanted[1].1).into_iter().filter_map(|(_, id)| {
+        let song = state.songs.iter().find(|s| s[0].1 == id).unwrap();
+        let (_, token) = song.iter().find(|(c, _)| c == code).unwrap();
+        let token = String::from_utf8(token.clone()).unwrap();
+        state.files.get(&token)?;
+        let address = format!("{}/blob/{token}?SECRET", self.url);
+        let named = [
+          tlv("mdky", name.as_bytes()),
+          tlv("mdvl", address.as_bytes()),
+        ];
+        let fields = [tlv("miid", &id), tlv("mdcl", &named.concat())];
+
+        Some(tlv("mlit", &fields.concat()))
+      });
+
+      return list(rows.collect(), vec![]);
+    }
+
+    if let Some(file) = asked.strip_prefix("/blob/") {
+      return state.files[file.trim_end_matches("?SECRET")].clone();
     }
 
     assert!(request.contains("/edit"), "unexpected request: {request}");
     let mut answers = Vec::new();
     let mut loved = false;
+    let next = state.revision + 1;
+    let parts = elements(&elements(body)[0].1);
 
-    for (code, list) in elements(&elements(body)[0].1) {
+    if let Some((_, pin)) = parts.iter().find(|(code, _)| code == "mbcl") {
+      let (command, fields) = elements(pin).remove(0);
+      let fields: HashMap<String, Vec<u8>> = elements(&fields).into_iter().collect();
+      let kind = fields["mikd"][0];
+      let tap = fields.get("ajtp").map_or(0, |t| t[3]);
+
+      match command.as_str() {
+        "ajna" => state.pins.push((kind, tap)),
+        "ajnd" => state.pins.retain(|p| p.0 != kind),
+        other => panic!("{other}"),
+      }
+
+      answers = tlv("mlit", &ok);
+    }
+
+    let kind = parts.iter().find(|(code, _)| code == "mikd");
+
+    if let Some((_, item)) = parts.iter().find(|(code, _)| code == "mlcl")
+      && kind.is_some_and(|(_, kind)| kind[..] == [7])
+    {
+      state.album = elements(&elements(item)[0].1)[1].1[0];
+      state.revision = next;
+      let revision = number("musr", next);
+
+      return tlv("mebp", &[ok, revision].concat());
+    }
+
+    if let Some((_, ids)) = parts.iter().find(|(code, _)| code == "mida") {
+      for (_, id) in elements(ids) {
+        state.songs.retain(|s| s[0].1 != id);
+        state.gone.push((id, next));
+      }
+    }
+
+    for (code, list) in parts {
       for (_, item) in elements(&list).iter().filter(|_| code == "mlcl") {
         let fields = elements(item);
         let song = state
@@ -183,6 +327,8 @@ impl Apple {
           song.retain(|(c, _)| c != code);
           song.push((code.clone(), value));
         }
+
+        state.changed.insert(fields[0].1.clone(), next);
 
         answers.extend(tlv(
           "mlit",
@@ -214,6 +360,41 @@ impl Apple {
 
   fn edits(&self) -> usize {
     self.state.lock().unwrap().edits
+  }
+
+  /// What was asked for since the last time.
+  fn asked(&self) -> Vec<String> {
+    std::mem::take(&mut self.state.lock().unwrap().asked)
+  }
+
+  /// Set a field of a song as another device would.
+  fn set(&self, song: usize, code: &str, value: &[u8]) {
+    let mut state = self.state.lock().unwrap();
+    state.revision += 1;
+    let revision = state.revision;
+    let fields = &mut state.songs[song];
+    fields.retain(|(c, _)| c != code);
+    fields.push((code.into(), value.to_vec()));
+    let id = fields[0].1.clone();
+    state.changed.insert(id, revision);
+  }
+
+  fn delete(&self, song: usize) {
+    let mut state = self.state.lock().unwrap();
+    state.revision += 1;
+    let id = state.songs.remove(song)[0].1.clone();
+    let revision = state.revision;
+    state.gone.push((id, revision));
+  }
+
+  /// A folder for this test that is not there yet.
+  fn folder(&self, name: &str) -> PathBuf {
+    let dir = self.history.with_file_name(format!(
+      "{}-{name}",
+      self.history.file_name().unwrap().display()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
   }
 }
 
@@ -300,13 +481,36 @@ async fn a_plan_for_an_older_library_is_not_sent() {
   let edit = Edit::new().set(Field::Genre, "Rap");
   let plan = client.plan(&library).edit(ids(&library), &edit).unwrap();
 
-  apple.state.lock().unwrap().revision += 1;
+  apple.set(0, "asar", b"Someone else");
   let e = client.apply(plan).await.unwrap_err();
 
   assert_eq!(e.kind(), ErrorKind::Changed);
   assert!(e.run().is_none());
   assert_eq!(apple.edits(), 0);
   assert!(client.history().runs().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_revision_with_the_same_content_does_not_matter() {
+  let apple = Apple::new(&["One", "Two"]);
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let (one, two) = (library.songs()[0].id, library.songs()[1].id);
+  let edit = Edit::new().set(Field::Genre, "Rap");
+  let plan = client.plan(&library).edit([one], &edit).unwrap();
+
+  apple.state.lock().unwrap().revision += 1;
+  client.apply(plan).await.unwrap();
+
+  let library = client.refresh(&library).await.unwrap();
+  assert_eq!(library.song(one).unwrap().genre, "Rap");
+  let plan = client.plan(&library).delete_song(two).unwrap();
+
+  apple.state.lock().unwrap().revision += 1;
+  client.apply(plan.accept(Risk::Permanent)).await.unwrap();
+
+  let library = client.refresh(&library).await.unwrap();
+  assert_eq!(ids(&library), [one]);
 }
 
 #[tokio::test]
@@ -434,4 +638,245 @@ async fn what_makes_no_sense_is_refused_before_anything_is_sent() {
   let png = amlib::Image::from_bytes(*b"\x89PNG\r\n\x1a\n").unwrap();
   let cover = client.plan(&library).set_cover([SongId(11)], &png);
   assert_eq!(cover.unwrap_err().kind(), ErrorKind::Invalid);
+}
+
+#[tokio::test]
+async fn only_what_changed_is_read_again() {
+  let apple = Apple::new(&["One", "Two", "Three"]);
+  let client = apple.client();
+  let copy = apple.folder("copy");
+  let library = client.library().await.unwrap();
+  library.save(&copy).unwrap();
+  assert_eq!(apple.asked().len(), 7);
+
+  let same = client.refresh(&library).await.unwrap();
+  assert_eq!(apple.asked().len(), 1, "one question if nothing changed");
+  assert_eq!(same.revision(), library.revision());
+
+  apple.set(1, "minm", b"New");
+  apple.delete(0);
+  let now = client.refresh(&library).await.unwrap();
+  let asked = apple.asked();
+  assert!(
+    asked[1].ends_with("&revision-number=7&delta=5"),
+    "{asked:?}"
+  );
+  assert_eq!(
+    library.differences(&now).unwrap(),
+    ["gone: 11 One — A", r#"12 Two — A: title: "Two" -> "New""#]
+  );
+  assert_eq!(now.songs(), client.library().await.unwrap().songs());
+  assert_eq!(now.read_whole(), library.read_whole());
+
+  // The same from a copy on disk, which nothing can be planned from before.
+  let edit = Edit::new().set(Field::Year, 1995);
+  let saved = Library::open(&copy).unwrap();
+  let e = client.plan(&saved).edit([SongId(12)], &edit).unwrap_err();
+  assert_eq!(e.kind(), ErrorKind::Invalid);
+  let fresh = client.refresh(&saved).await.unwrap();
+  assert_eq!(fresh.songs(), now.songs());
+  assert!(client.plan(&fresh).edit([SongId(12)], &edit).is_ok());
+
+  // In place of the old copy, and not over anything else.
+  fresh.save(&copy).unwrap();
+  assert_eq!(Library::open(&copy).unwrap().songs(), now.songs());
+  std::fs::write(copy.join("mine.txt"), "x").unwrap();
+  assert_eq!(fresh.save(&copy).unwrap_err().kind(), ErrorKind::Storage);
+
+  apple.state.lock().unwrap().revision = 2;
+  let e = client.refresh(&fresh).await.unwrap_err();
+  assert_eq!(e.kind(), ErrorKind::Invalid, "that is another account");
+}
+
+#[tokio::test]
+async fn a_save_that_broke_off_is_noticed() {
+  let apple = Apple::new(&["One"]);
+  let library = apple.client().library().await.unwrap();
+  let copy = apple.folder("copy");
+  library.save(&copy).unwrap();
+  std::fs::write(copy.join("saving"), "").unwrap();
+
+  assert_eq!(Library::open(&copy).unwrap_err().kind(), ErrorKind::Storage);
+  library.save(&copy).unwrap();
+  assert!(Library::open(&copy).is_ok());
+}
+
+#[tokio::test]
+async fn a_watch_tells_of_changes() {
+  let apple = Apple::new(&["One"]);
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let mut watch = client
+    .watch(library)
+    .every(Duration::from_millis(20))
+    .whole_every(Duration::from_secs(3600));
+
+  let nothing = tokio::time::timeout(Duration::from_millis(200), watch.next()).await;
+  assert!(nothing.is_err());
+
+  apple.set(0, "minm", b"New");
+  assert_eq!(watch.next().await.unwrap().songs()[0].title, "New");
+
+  // Without a new revision only a look at everything finds it.
+  let timed = ("ajTS".into(), vec![1]);
+  apple.state.lock().unwrap().songs[0].push(timed);
+  let nothing = tokio::time::timeout(Duration::from_millis(200), watch.next()).await;
+  assert!(nothing.is_err());
+
+  let old = watch.library().clone();
+  let mut watch = watch.whole_every(Duration::ZERO);
+  let now = watch.next().await.unwrap();
+  assert_eq!(old.differences(&now).unwrap().len(), 1);
+  assert!(now.read_whole() > old.read_whole());
+}
+
+#[tokio::test]
+async fn loves_and_pins_go_back_to_what_was_saved() {
+  let apple = Apple::new(&["One", "Two"]);
+  let client = apple.client();
+  let song = SongId(11);
+  let (album, artist) = (Item::Album(song), Item::Artist(song));
+
+  let library = client.library().await.unwrap();
+  let pin = PinAction::Pin(Some(Tap::Play));
+  let plan = client.plan(&library).pin(album, pin).unwrap();
+  client.apply(plan).await.unwrap();
+  let library = client.refresh(&library).await.unwrap();
+  assert_eq!(library.love(album), Some(Love::Neither));
+  let copy = apple.folder("copy");
+  library.save(&copy).unwrap();
+
+  let mut now = library.clone();
+  for (item, love) in [(album, Love::Loved), (Item::Song(song), Love::Disliked)] {
+    let plan = client.plan(&now).love(item, love).unwrap();
+    assert_eq!(plan.changes()[0].item, Some(item));
+    client.apply(plan).await.unwrap();
+    now = client.refresh(&now).await.unwrap();
+    assert_eq!(now.love(item), Some(love));
+  }
+  for (item, action) in [(album, PinAction::Unpin), (artist, PinAction::Pin(None))] {
+    let plan = client.plan(&now).pin(item, action).unwrap();
+    client.apply(plan).await.unwrap();
+    now = client.refresh(&now).await.unwrap();
+  }
+  assert_eq!(now.pins().unwrap()[0].item, Some(artist));
+  // When a song was loved is a field of its own, which cannot be put back.
+  let differences = |a: &Library, b: &Library| -> Vec<String> {
+    let all = a.differences(b).unwrap().into_iter();
+    all.filter(|d| !d.contains("date loved")).collect()
+  };
+  let changed = differences(&library, &now);
+  assert!(changed.contains(&r#"album "Alb": neither -> loved"#.into()));
+  assert_eq!(changed.len(), 3, "{changed:?}");
+
+  let saved = Library::open(&copy).unwrap();
+  let plan = client.plan(&now).restore_marks(&saved).unwrap();
+  assert_eq!(plan.changes().len(), 3, "{plan}");
+  let outcome = client.apply(plan).await.unwrap();
+  let back = client.refresh(&now).await.unwrap();
+  assert_eq!(differences(&saved, &back), [""; 0]);
+  assert!(client.plan(&back).restore_marks(&saved).unwrap().is_empty());
+
+  // It was one run, and one undo takes it back.
+  assert_eq!(outcome.runs.len(), 1);
+  let undo = client.undo(outcome.run().unwrap()).await.unwrap();
+  assert_eq!(undo.changes().len(), 3);
+  client.apply(undo).await.unwrap();
+  let again = client.refresh(&back).await.unwrap();
+  assert_eq!(differences(&now, &again), [""; 0]);
+
+  // What was changed since stays, and what is gone is named.
+  let plan = client.plan(&again).love(album, Love::Disliked).unwrap();
+  client.apply(plan).await.unwrap();
+  let undo = client.undo(outcome.run().unwrap()).await.unwrap();
+  assert_eq!((undo.changes().len(), undo.skipped().len()), (0, 1));
+
+  apple.delete(0);
+  let now = client.refresh(&again).await.unwrap();
+  let plan = client.plan(&now).restore_marks(&again).unwrap();
+  assert_eq!(plan.skipped()[0].change.title, "One");
+
+  // The library before a run has no loves of albums.
+  let before = client.history().before(outcome.run().unwrap()).unwrap();
+  assert_eq!((before.love(album), before.pins()), (None, None));
+  let e = client.plan(&now).restore_marks(&before).unwrap_err();
+  assert_eq!(e.kind(), ErrorKind::Invalid);
+}
+
+#[tokio::test]
+async fn a_backup_has_the_files_of_ones_own() {
+  let apple = Apple::new(&["One", "Two", "Three"]);
+  let client = apple.client();
+  let (cover, words) = (b"\xff\xd8\xff cover".to_vec(), b"One line\n".to_vec());
+  let hash = |bytes: &[u8]| {
+    let sum = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let hex: Vec<String> = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    hex.concat()
+  };
+  let (jpg, txt, lost) = (hash(&cover), hash(&words), "ab".repeat(32));
+
+  apple.set(0, "aeCT", jpg.as_bytes());
+  apple.set(1, "aeCT", jpg.as_bytes());
+  apple.set(1, "aeCt", txt.as_bytes());
+  apple.set(2, "aeCT", b"Music122/v4/x.jpg");
+  let put = |name: &str, file: &[u8]| {
+    let mut state = apple.state.lock().unwrap();
+    state.files.insert(name.into(), file.into());
+  };
+  put(&jpg, &cover);
+  put(&txt, &words);
+
+  let library = client.library().await.unwrap();
+  let song = library.song(SongId(12)).unwrap();
+  assert_eq!(song.cover, Cover::Own(jpg.clone()));
+  assert_eq!(song.lyrics.as_ref(), Some(&txt));
+
+  let dir = apple.folder("backup");
+  let backup = client.backup(&library, &dir).await.unwrap();
+  assert_eq!((backup.covers, backup.lyrics), (1, 1));
+  assert!(backup.missing.is_empty());
+  let read = |name: String| std::fs::read(dir.join(name)).unwrap();
+  assert_eq!(read(format!("covers/{jpg}.jpg")), cover);
+  assert_eq!(read(format!("lyrics/{txt}.txt")), words);
+  assert_eq!(Library::open(&dir).unwrap().songs(), library.songs());
+
+  let e = client.backup(&library, &dir).await.unwrap_err();
+  assert_eq!(e.kind(), ErrorKind::Storage, "only into a new folder");
+
+  // A file that is not what was sent, and one that Apple does not give.
+  put(&jpg, b"other");
+  apple.set(2, "aeCt", lost.as_bytes());
+  let library = client.refresh(&library).await.unwrap();
+  let backup = client.backup(&library, apple.folder("second")).await;
+  let backup = backup.unwrap();
+  let missing: Vec<u32> = backup.missing.iter().map(|m| m.song.0).collect();
+  assert_eq!(
+    (backup.covers, backup.lyrics, &missing[..]),
+    (0, 1, &[11, 13][..])
+  );
+  assert!(!format!("{backup:?}").contains("SECRET"));
+}
+
+#[tokio::test]
+async fn a_smart_playlist_says_what_fits() {
+  let apple = Apple::new(&["One", "Two"]);
+  apple.set(1, "asyr", &1995u16.to_be_bytes());
+  let client = apple.client();
+  let library = client.library().await.unwrap();
+  let year = |from, to| Rule::Number(NumberField::Year, NumberMatch::Between(from, to));
+  let rules = SmartRules::all([year(1990, 1999)]).limit(5, Pick::Random);
+
+  let songs = library.matching(&rules).unwrap();
+  assert_eq!(songs.iter().map(|s| s.id.0).collect::<Vec<_>>(), [12]);
+
+  let new = NewPlaylist::smart("Nineties", rules);
+  let plan = client.plan(&library).create_playlist(new).unwrap();
+  assert_eq!(
+    plan.notes(),
+    ["1 of 2 songs fit these rules now, and each device picks up to 5 of them by itself"]
+  );
+
+  let bad = SmartRules::all([year(9, 5)]);
+  let e = library.matching(&bad).unwrap_err();
+  assert_eq!(e.kind(), ErrorKind::Invalid);
 }

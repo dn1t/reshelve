@@ -10,7 +10,7 @@
 use crate::error::fault;
 use crate::media::files::Found;
 use crate::net::catalog::Catalog;
-use crate::net::client::{StoreClient, Track, listed};
+use crate::net::client::{List, StoreClient, Track, listed};
 use crate::net::courier::{Courier, Image};
 use crate::ops::artwork;
 use crate::ops::edits::{self, Listing, Sending};
@@ -444,7 +444,10 @@ impl Linker<'_> {
     let row = rows
       .get(&song.miid)
       .ok_or_else(|| fault!(Changed, "the song is gone"))?;
-    let old = linked(&self.cli.groups("albums").await?, &text(row, "ajAi"));
+    let old = linked(
+      &self.cli.list(&List::ALBUMS, None).await?,
+      &text(row, "ajAi"),
+    );
 
     let mut names = Vec::new();
 
@@ -478,7 +481,10 @@ impl Linker<'_> {
         .get(&song.miid)
         .ok_or_else(|| fault!(Changed, "the song is gone"))?;
 
-      id = linked(&self.cli.groups("albums").await?, &text(row, "ajAi"));
+      id = linked(
+        &self.cli.list(&List::ALBUMS, None).await?,
+        &text(row, "ajAi"),
+      );
 
       if id != 0 && id != old {
         break;
@@ -737,7 +743,7 @@ impl Linker<'_> {
       }
     }
 
-    let albums = self.cli.groups("albums").await?;
+    let albums = self.cli.list(&List::ALBUMS, None).await?;
 
     for song in &goal.songs {
       let got = now
@@ -819,7 +825,7 @@ pub fn is_link(history: &Path, id: &str) -> bool {
 
 /// The catalog album behind each song's library album. None if the server does not say.
 pub async fn links(cli: &StoreClient, listing: &[Node]) -> Option<HashMap<u32, u64>> {
-  let albums = cli.groups("albums").await.ok()?;
+  let albums = cli.list(&List::ALBUMS, None).await.ok()?;
   let by: HashMap<String, u64> = listed(&albums)
     .into_iter()
     .map(|g| (text(g, "ajAi"), daap::find_u64(g, "aePI")))

@@ -13,12 +13,14 @@ use crate::ops::edits::{self, Left};
 use crate::ops::history::{self as journal, Entry};
 use crate::ops::import::{self, Importer};
 use crate::ops::link::{self, Goal};
-use crate::ops::marks::{self, PinAction};
+use crate::ops::marks::{self, PinAction, Shelf};
 use crate::ops::playlists::{self, Action};
 use crate::ops::{artwork, undo};
 use crate::playlist::{NewPlaylist, PlaylistEdit};
 use crate::signer::blocking;
+use crate::smart::SmartRules;
 use crate::upload::{MusicFiles, UploadOptions};
+use anyhow::Context;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -51,7 +53,8 @@ pub enum Risk {
   Public,
   /// It cannot be undone, neither with this crate nor in Apple's apps.
   Permanent,
-  /// A cover is lost: it was not sent from here, so there is no copy to put back.
+  /// A cover is lost: it was not sent from here, so there is no copy to put back. A
+  /// [backup](Client::backup) made before has one.
   LosesCover,
 }
 
@@ -312,6 +315,8 @@ pub enum Stage {
   Linking,
   /// Playlists, counted in requests.
   Playlists,
+  /// Love and pins, counted in changes.
+  Marks,
 }
 
 /// Works out changes to a [`Library`], without making them.
@@ -426,9 +431,12 @@ impl Planner<'_> {
     !artwork::unrecoverable(&self.client.shared.history, targets).is_empty()
   }
 
-  /// Make a playlist or folder.
+  /// Make a playlist or folder. For a smart one, the [notes](Plan::notes) say how many songs fit its
+  /// rules now.
   pub fn create_playlist(&self, new: NewPlaylist) -> Result<Plan> {
-    self.playlists(new.action())
+    let note = new.rules().map(|r| self.matching(r)).transpose()?;
+
+    Ok(self.playlists(new.action())?.noting(note))
   }
 
   /// Change a playlist or folder.
@@ -437,7 +445,24 @@ impl Planner<'_> {
       self.client.shared.identity()?;
     }
 
-    self.playlists(edit.action(id))
+    let note = match &edit {
+      PlaylistEdit::SetRules(rules) => Some(self.matching(rules)?),
+      _ => None,
+    };
+
+    Ok(self.playlists(edit.action(id))?.noting(note))
+  }
+
+  fn matching(&self, rules: &SmartRules) -> Result<String> {
+    let (fit, all) = (
+      self.library.matching(rules)?.len(),
+      self.library.songs().len(),
+    );
+    let picks = rules.limit.map_or(String::new(), |(n, _)| {
+      format!(", and each device picks up to {n} of them by itself")
+    });
+
+    Ok(format!("{fit} of {all} songs fit these rules now{picks}"))
   }
 
   /// Delete a playlist or an empty folder. Its songs stay in the library. Undoing this makes a new
@@ -509,37 +534,39 @@ impl Planner<'_> {
   }
 
   /// Love something, dislike it, or neither.
-  pub async fn love(&self, item: Item, love: Love) -> Result<Plan> {
-    self
-      .marks(move |cli, library| async move {
-        marks::plan_love(&cli, library.items(), item, love).await
-      })
-      .await
+  pub fn love(&self, item: Item, love: Love) -> Result<Plan> {
+    self.marks(marks::plan_love(self.shelf()?, item, love)?)
   }
 
   /// Pin something to the top of the library, unpin it, or move its pin.
-  pub async fn pin(&self, item: Item, action: PinAction) -> Result<Plan> {
-    self
-      .marks(move |cli, library| async move {
-        marks::plan_pin(&cli, library.items(), item, action).await
-      })
-      .await
+  pub fn pin(&self, item: Item, action: PinAction) -> Result<Plan> {
+    self.marks(marks::plan_pin(self.shelf()?, item, action)?)
   }
 
-  async fn marks<F>(
-    &self,
-    plan: impl FnOnce(StoreClient, Library) -> F + Send + 'static,
-  ) -> Result<Plan>
-  where
-    F: Future<Output = anyhow::Result<Option<marks::Plan>>> + Send,
-  {
-    self.library.listing()?;
-    let library = self.library.clone();
-    let plan = self
-      .client
-      .task(move |shared| async move { plan(shared.store.clone(), library).await })
-      .await?;
+  /// Give the songs, albums, artists and playlists the loves, and the library the pins, that they
+  /// had in a library that was [saved](Library::save) before.
+  ///
+  /// Loves and pins given since are taken away. What is no longer in the library is
+  /// [skipped](Plan::skipped), and what is new since keeps its love.
+  pub fn restore_marks(&self, saved: &Library) -> Result<Plan> {
+    let saved = saved.shelf().ok_or_else(|| {
+      fault!(
+        Invalid,
+        "that library was saved without the loves of albums and artists and without the pins, so they cannot be restored from it"
+      )
+    })?;
 
+    self.marks(marks::restore(self.shelf()?, saved)?)
+  }
+
+  fn shelf(&self) -> Result<Shelf<'_>> {
+    self.library.listing()?;
+    let shelf = self.library.shelf();
+
+    Ok(shelf.ok_or_else(|| fault!(Invalid, "this library was read without its pins"))?)
+  }
+
+  fn marks(&self, plan: marks::Plan) -> Result<Plan> {
     Ok(Plan::marks(plan).from(self.library))
   }
 
@@ -637,14 +664,12 @@ impl LinkTo {
 }
 
 impl Plan {
-  fn marks(plan: Option<marks::Plan>) -> Self {
-    match plan {
-      Some(plan) => {
-        let entry = plan.entry.clone();
-        Self::new(Work::Marks(plan), [&entry])
-      }
-      None => Self::nothing(),
-    }
+  fn marks(mut plan: marks::Plan) -> Self {
+    let left = std::mem::take(&mut plan.left);
+
+    Self::new(Work::Edit(vec![]), plan.entries())
+      .filled(Work::Marks(plan))
+      .skipping(left)
   }
 
   /// What an upload comes to.
@@ -686,8 +711,8 @@ impl Plan {
         Self::playlists(&library, plan)
       }
       undo::Kind::Marks => {
-        let plan = marks::undo(&shared.store, id, &entries, undo.force).await?;
-        Self::marks(plan).from(&library)
+        let shelf = library.shelf().context("the library was just read")?;
+        Self::marks(marks::undo(shelf, id, &entries, undo.force)?).from(&library)
       }
       undo::Kind::Added => match add::plan_undo(&shared.store, id, &entries, undo.force).await? {
         Some(removal) => {
@@ -757,19 +782,32 @@ impl Plan {
   }
 
   /// Send it. The client has checked that every risk is accepted.
-  pub(crate) async fn send(self, shared: &Shared, cli: &StoreClient) -> anyhow::Result<usize> {
+  pub(crate) async fn send(mut self, shared: &Shared, cli: &StoreClient) -> anyhow::Result<usize> {
     let history = &shared.history;
     let sending = shared.sending(self.max_requests, self.allows(Risk::MayLink));
 
-    if let Some(revision) = self.library.as_ref().and_then(Library::revision) {
-      let current = cli.current_revision().await?;
+    if let Some(library) = &mut self.library {
+      let now = library.refresh(cli).await?;
       anyhow::ensure!(
-        current == revision,
+        now.says_the_same(library),
         fault!(
           Changed,
-          "the library was changed elsewhere since it was read (revision {revision} -> {current}), so nothing was sent. Read it again and make a new plan"
+          "the library was changed elsewhere since it was read (revision {} -> {}), so nothing was sent. Read it again and make a new plan",
+          library.revision().unwrap_or(0),
+          now.revision().unwrap_or(0)
         )
       );
+
+      if let Some(revision) = now.revision() {
+        match &mut self.work {
+          Work::Playlists(plan) => plan.at(revision),
+          Work::Delete(gone) => gone.revision = revision,
+          Work::UndoAdd(removal) => removal.revision = revision,
+          _ => {}
+        }
+      }
+
+      *library = now;
     }
 
     let public = self.allows(Risk::Public);

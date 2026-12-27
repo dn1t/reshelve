@@ -7,6 +7,7 @@
 use crate::edit::{Edit, Field, Restore, Value};
 use crate::error::fault;
 use crate::net::client::{StoreClient, Track, listed};
+use crate::ops::backup::LYRICS_TOKEN;
 use crate::ops::history::{self, Change, Entry, Run, Verdict, same};
 use crate::ops::link;
 use crate::ops::upload::album_artist;
@@ -905,6 +906,8 @@ fn called(code: &str) -> String {
     Some(f) => f.name.into(),
     _ if code == "aeCT" => "cover".into(),
     _ if code == "aeCM" => "cloud status".into(),
+    _ if code == "aelr" => "date loved".into(),
+    _ if code == LYRICS_TOKEN => "lyrics".into(),
     _ => format!("field {code}"),
   }
 }
@@ -914,7 +917,7 @@ fn short(code: &str, v: &[u8]) -> String {
   match v.len() {
     _ if body::FIELDS.iter().any(|f| f.code == code) => body::show(code, v),
     0 => "(empty)".into(),
-    _ if code == "aeCT" => format!(
+    _ if ["aeCT", LYRICS_TOKEN].contains(&code) => format!(
       "{:?}",
       String::from_utf8_lossy(v)
         .chars()

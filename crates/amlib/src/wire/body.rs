@@ -317,6 +317,15 @@ pub fn show(code: &str, bytes: &[u8]) -> String {
 
   let n = bytes.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
 
+  if code == "aels" {
+    return match n {
+      2 => "loved",
+      3 => "disliked",
+      _ => "neither",
+    }
+    .into();
+  }
+
   match FIELDS.iter().find(|f| f.code == code).map(|f| f.form) {
     Some(Form::Number | Form::Int(_) | Form::Day) if n == 0 => "(empty)".into(),
     Some(Form::Int(1)) if ["asur", "aslr"].contains(&code) => {

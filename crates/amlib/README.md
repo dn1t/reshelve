@@ -32,8 +32,9 @@ if let Some(run) = outcome.run() {
 
 ## How it works
 
-1. **`Library`** is a copy of all songs, albums and playlists at one moment. It is plain data: cheap
-   to clone, and safe to hand to a UI.
+1. **`Library`** is a copy of all songs, albums, playlists and pins at one moment. It is plain data:
+   cheap to clone, and safe to hand to a UI. `library.save(folder)` keeps it on disk, and
+   `client.refresh(&library)` asks Apple only for what changed since.
 2. **`Plan`** is a change that has been worked out and not sent. It lists every old and new value, and
    the risks you have to accept first, such as deleting something for good. A `Planner` makes plans,
    from `client.plan(&library)`.
@@ -47,11 +48,15 @@ if let Some(run) = outcome.run() {
 | edit fields of one song or thousands | `planner.edit` |
 | set, remove or restore covers | `planner.set_cover`, `remove_cover`, `restore_cover` |
 | make, change and delete playlists | `planner.create_playlist`, `edit_playlist`, `delete_playlist` |
+| choose the songs of a smart playlist by rules | `SmartRules`, `library.matching` |
 | love, dislike and pin | `planner.love`, `planner.pin` |
+| put loves and pins back as they once were | `planner.restore_marks` |
 | add from Apple Music, delete a song | `planner.add`, `planner.delete_song` |
 | link uploads to an album of the catalog | `planner.link` |
 | upload MP3 and M4A files | `MusicFiles::read`, `client.upload` |
 | find duplicates, compare with an older copy | `library.duplicates`, `library.differences` |
+| keep up with changes made elsewhere | `client.refresh`, `client.watch` |
+| save the library with your own covers and lyrics | `client.backup` |
 
 ## What you need
 

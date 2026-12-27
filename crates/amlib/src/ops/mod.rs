@@ -2,6 +2,7 @@
 
 pub mod add;
 pub mod artwork;
+pub mod backup;
 pub mod delete;
 pub mod duplicates;
 pub mod edits;
@@ -10,5 +11,6 @@ pub mod import;
 pub mod link;
 pub mod marks;
 pub mod playlists;
+pub mod sync;
 pub mod undo;
 pub mod upload;

@@ -3,6 +3,7 @@
 use crate::Image;
 use crate::library::{PlaylistId, SongId};
 use crate::ops::playlists::Action;
+use crate::smart::SmartRules;
 use std::fmt;
 use std::time::SystemTime;
 
@@ -19,6 +20,9 @@ pub struct Playlist {
   pub folder: Option<PlaylistId>,
   /// The songs, in order. Empty for a smart playlist, whose rules decide them.
   pub songs: Vec<SongId>,
+  /// The rules of a smart playlist. None for any other, and for rules that this crate cannot read,
+  /// such as groups of rules or rules about other playlists.
+  pub rules: Option<SmartRules>,
   /// Whether others can see it.
   pub public: bool,
   /// Whether it is yours to change.
@@ -63,7 +67,7 @@ enum New {
   },
   Smart {
     name: String,
-    title_contains: String,
+    rules: SmartRules,
   },
   Folder {
     name: String,
@@ -93,11 +97,11 @@ impl NewPlaylist {
     })
   }
 
-  /// A smart playlist of the songs whose title contains a text.
-  pub fn smart(name: impl Into<String>, title_contains: impl Into<String>) -> Self {
+  /// A smart playlist, which holds the songs that fit its rules.
+  pub fn smart(name: impl Into<String>, rules: SmartRules) -> Self {
     Self(New::Smart {
       name: name.into(),
-      title_contains: title_contains.into(),
+      rules,
     })
   }
 
@@ -114,6 +118,13 @@ impl NewPlaylist {
     }
 
     self
+  }
+
+  pub(crate) fn rules(&self) -> Option<&SmartRules> {
+    match &self.0 {
+      New::Smart { rules, .. } => Some(rules),
+      _ => None,
+    }
   }
 
   pub(crate) fn action(self) -> Action {
@@ -134,13 +145,7 @@ impl NewPlaylist {
         seed: seed.0,
         songs: ids(songs),
       },
-      New::Smart {
-        name,
-        title_contains,
-      } => Action::CreateSmart {
-        name,
-        title_contains,
-      },
+      New::Smart { name, rules } => Action::CreateSmart { name, rules },
       New::Folder { name } => Action::CreateFolder { name },
     }
   }
@@ -174,8 +179,9 @@ pub enum PlaylistEdit {
   SetPhoto(Image),
   /// Take the picture off. The playlist gets the drawn cover that new ones have.
   RemovePhoto,
-  /// Replace all rules of a smart playlist with "title contains".
-  TitleContains(String),
+  /// Replace all rules of a smart playlist. Rules that this crate [cannot read](Playlist::rules)
+  /// are not replaced.
+  SetRules(SmartRules),
   /// Let others see it, or no longer.
   Public(bool),
 }
@@ -202,7 +208,7 @@ impl PlaylistEdit {
       Self::DrawCover(cover) => Action::DrawCover(id, cover),
       Self::SetPhoto(image) => Action::SetPhoto(id, image),
       Self::RemovePhoto => Action::RemovePhoto(id),
-      Self::TitleContains(text) => Action::SetRule(id, text),
+      Self::SetRules(rules) => Action::SetRules(id, rules),
       Self::Public(true) => Action::Publish(id),
       Self::Public(false) => Action::Unpublish(id),
     }

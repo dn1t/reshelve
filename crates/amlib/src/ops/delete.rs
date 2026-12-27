@@ -104,7 +104,8 @@ pub struct Deletion {
   pub playlists: Vec<String>,
   /// Other entries with this title and artist, which stay: id and album.
   pub same_named: Vec<(u32, String)>,
-  revision: u32,
+  /// Where the library stands: the deletion is refused at any other revision.
+  pub revision: u32,
   items: Arc<Vec<Node>>,
   lists: Arc<Vec<Node>>,
 }
