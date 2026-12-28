@@ -14,6 +14,10 @@ const SONGS: [[&str; 3]; 6] = [
   ["서리", "밤의 지도", "서리"],
 ];
 
+/// ids of songs
+const EXPLICIT: [u32; 2] = [1, 4];
+const FAVORITE_ALBUM: [u32; 2] = [4, 6];
+
 const PLAYLISTS: [&str; 4] = [
   "Favourite Songs",
   "Gangsta Rap Essentials",
@@ -30,6 +34,8 @@ pub fn library() -> Library {
       artist,
       album,
       album_artist,
+      explicit: EXPLICIT.contains(&id),
+      favorite_album: FAVORITE_ALBUM.contains(&id),
     }
   });
 

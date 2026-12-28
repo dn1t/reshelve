@@ -7,6 +7,8 @@ pub struct Song {
   pub artist: SharedString,
   pub album: SharedString,
   pub album_artist: SharedString,
+  pub explicit: bool,
+  pub favorite_album: bool,
 }
 
 impl Song {
@@ -22,6 +24,8 @@ impl Song {
 pub struct Album {
   pub title: SharedString,
   pub artist: SharedString,
+  pub explicit: bool,
+  pub favorite: bool,
   pub songs: Vec<SongId>,
 }
 
@@ -40,12 +44,12 @@ pub struct Library {
 impl Library {
   /// group songs together by album artist and album title
   pub fn new(songs: Vec<Song>, playlists: Vec<Playlist>) -> Self {
-    let mut albums: BTreeMap<_, Vec<SongId>> = BTreeMap::new();
+    let mut albums: BTreeMap<_, Vec<&Song>> = BTreeMap::new();
 
     for song in &songs {
       if !song.album.is_empty() {
         let key = (song.filed_under(), &song.album);
-        albums.entry(key).or_default().push(song.id);
+        albums.entry(key).or_default().push(song);
       }
     }
 
@@ -54,7 +58,9 @@ impl Library {
       .map(|((artist, title), songs)| Album {
         title: title.clone(),
         artist: artist.clone(),
-        songs,
+        explicit: songs.iter().any(|song| song.explicit),
+        favorite: songs.iter().any(|song| song.favorite_album),
+        songs: songs.iter().map(|song| song.id).collect(),
       })
       .collect();
 
@@ -82,17 +88,21 @@ impl Library {
 mod tests {
   use super::*;
 
-  fn albums(songs: &[[&'static str; 3]]) -> Vec<Vec<u32>> {
-    let songs = songs.iter().zip(1..).map(|(song, id)| {
-      let [artist, album, album_artist] = song.map(Into::into);
+  fn song(id: u32, tags: [&'static str; 3]) -> Song {
+    let [artist, album, album_artist] = tags.map(Into::into);
 
-      Song {
-        id: SongId(id),
-        artist,
-        album,
-        album_artist,
-      }
-    });
+    Song {
+      id: SongId(id),
+      artist,
+      album,
+      album_artist,
+      explicit: false,
+      favorite_album: false,
+    }
+  }
+
+  fn albums(songs: &[[&'static str; 3]]) -> Vec<Vec<u32>> {
+    let songs = songs.iter().zip(1..).map(|(tags, id)| song(id, *tags));
     let library = Library::new(songs.collect(), Vec::new());
 
     library
@@ -126,5 +136,17 @@ mod tests {
     ]);
 
     assert_eq!(albums, [vec![1, 2]]);
+  }
+
+  #[test]
+  fn one_song_marks_its_album() {
+    let mut songs = [1, 2].map(|id| song(id, ["One", "Greatest Hits", "One"]));
+    songs[0].explicit = true;
+    songs[1].favorite_album = true;
+
+    let library = Library::new(songs.into(), Vec::new());
+    let album = &library.albums()[0];
+
+    assert!(album.explicit && album.favorite);
   }
 }

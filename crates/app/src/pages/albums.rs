@@ -1,9 +1,11 @@
 use gpui_kit::base::h_flex;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::ops::Range;
 
+use crate::components::common::marks;
 use crate::components::layout::sidebar;
 use crate::model::library::Album;
 
@@ -75,7 +77,14 @@ fn tile(album: &Album, cover: Pixels, cx: &App) -> Stateful<Div> {
         .rounded(cx.theme().radius)
         .bg(cx.theme().muted),
     )
-    .child(div().pt(px(7.)).truncate().child(album.title.clone()))
+    .child(
+      h_flex()
+        .pt(px(7.))
+        .gap(px(5.))
+        .child(div().min_w_0().truncate().child(album.title.clone()))
+        .when(album.explicit, |this| this.child(marks::explicit(cx)))
+        .when(album.favorite, |this| this.child(marks::favorite(cx))),
+    )
     .child(
       div()
         .truncate()
