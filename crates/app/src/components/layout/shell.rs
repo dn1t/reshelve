@@ -4,15 +4,25 @@ use gpui_kit::*;
 use crate::components::common::empty::empty;
 use crate::components::layout::{sidebar::Sidebar, status_bar::StatusBar, toolbar::Toolbar};
 use crate::model::library::{Library, Playlist};
+use crate::pages::albums::Albums;
 use crate::state::nav::{Nav, Page};
 
 pub struct Shell {
   library: Option<Library>,
+  albums: Option<Entity<Albums>>,
 }
 
 impl Shell {
-  pub fn new(library: Option<Library>) -> Self {
-    Self { library }
+  pub fn new(library: Option<Library>, cx: &mut Context<Self>) -> Self {
+    let albums = match &library {
+      Some(library) if !library.albums().is_empty() => {
+        let albums = library.albums().to_vec();
+        Some(cx.new(|_| Albums::new(albums)))
+      }
+      _ => None,
+    };
+
+    Self { library, albums }
   }
 
   fn playlists(&self) -> Vec<Playlist> {
@@ -52,6 +62,10 @@ impl Shell {
 impl Render for Shell {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let page = Nav::global(cx).read(cx).page();
+    let content = match (page, &self.albums) {
+      (Page::Albums, Some(albums)) => albums.clone().into_any_element(),
+      _ => empty("nothing here yet...", cx).into_any_element(),
+    };
 
     h_flex()
       .size_full()
@@ -63,12 +77,7 @@ impl Render for Shell {
           .flex_1()
           .min_w_0()
           .child(Toolbar::new(self.title(page)))
-          .child(
-            div()
-              .flex_1()
-              .min_h_0()
-              .child(empty("nothing here yet...", cx)),
-          )
+          .child(div().flex_1().min_h_0().child(content))
           .child(StatusBar::new(self.status())),
       )
   }

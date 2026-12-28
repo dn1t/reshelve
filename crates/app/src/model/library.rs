@@ -19,6 +19,13 @@ impl Song {
 }
 
 #[derive(Clone)]
+pub struct Album {
+  pub title: SharedString,
+  pub artist: SharedString,
+  pub songs: Vec<SongId>,
+}
+
+#[derive(Clone)]
 pub struct Playlist {
   pub id: PlaylistId,
   pub name: SharedString,
@@ -26,7 +33,7 @@ pub struct Playlist {
 
 pub struct Library {
   songs: Vec<Song>,
-  albums: Vec<Vec<SongId>>,
+  albums: Vec<Album>,
   playlists: Vec<Playlist>,
 }
 
@@ -42,7 +49,14 @@ impl Library {
       }
     }
 
-    let albums = albums.into_values().collect();
+    let albums = albums
+      .into_iter()
+      .map(|((artist, title), songs)| Album {
+        title: title.clone(),
+        artist: artist.clone(),
+        songs,
+      })
+      .collect();
 
     Self {
       songs,
@@ -55,7 +69,7 @@ impl Library {
     &self.songs
   }
 
-  pub fn albums(&self) -> &[Vec<SongId>] {
+  pub fn albums(&self) -> &[Album] {
     &self.albums
   }
 
@@ -84,7 +98,7 @@ mod tests {
     library
       .albums()
       .iter()
-      .map(|songs| songs.iter().map(|id| id.0).collect())
+      .map(|album| album.songs.iter().map(|id| id.0).collect())
       .collect()
   }
 

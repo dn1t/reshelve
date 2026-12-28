@@ -8,6 +8,7 @@ use crate::state::nav::Nav;
 mod assets;
 mod components;
 mod model;
+mod pages;
 mod state;
 mod theme;
 
@@ -29,7 +30,7 @@ fn main() {
         .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
         .detach();
 
-      cx.new(|_| Shell::new(library))
+      cx.new(|cx| Shell::new(library, cx))
     })
     .detach_and_log_err(cx);
     cx.activate(true);

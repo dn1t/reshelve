@@ -9,6 +9,8 @@ use crate::components::common::drag_area::drag_area;
 use crate::model::library::Playlist;
 use crate::state::nav::{Nav, Page};
 
+pub const WIDTH: Pixels = px(208.);
+
 #[derive(IntoElement)]
 pub struct Sidebar {
   playlists: Vec<Playlist>,
@@ -34,7 +36,7 @@ impl RenderOnce for Sidebar {
 
     v_flex()
       .h_full()
-      .w(px(208.))
+      .w(WIDTH)
       .bg(cx.theme().sidebar)
       .border_r_1()
       .border_color(cx.theme().sidebar_border)
