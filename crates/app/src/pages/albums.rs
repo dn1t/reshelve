@@ -59,7 +59,7 @@ impl Render for Albums {
       .relative()
       .size_full()
       .vertical_scrollbar(&self.scroll)
-      .child(grid.track_scroll(&self.scroll).size_full())
+      .child(grid.track_scroll(&self.scroll).size_full().pb(px(GAP)))
   }
 }
 
