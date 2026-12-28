@@ -3,9 +3,12 @@ use gpui_kit::*;
 
 use crate::components::layout::shell::Shell;
 use crate::model::demo;
+use crate::state::nav::Nav;
 
+mod assets;
 mod components;
 mod model;
+mod state;
 mod theme;
 
 fn main() {
@@ -13,9 +16,10 @@ fn main() {
     .any(|arg| arg == "--sample")
     .then(demo::library);
 
-  application().with_assets(assets::Assets).run(move |cx| {
+  application().with_assets(assets::AppAssets).run(move |cx| {
     init(cx);
     theme::load(cx);
+    Nav::init(cx);
 
     cx.on_window_closed(|cx, _| cx.quit()).detach();
 
