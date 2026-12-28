@@ -1,4 +1,4 @@
-use amlib::SongId;
+use amlib::{PlaylistId, SongId};
 use gpui_kit::SharedString;
 use std::collections::BTreeMap;
 
@@ -18,14 +18,21 @@ impl Song {
   }
 }
 
+#[derive(Clone)]
+pub struct Playlist {
+  pub id: PlaylistId,
+  pub name: SharedString,
+}
+
 pub struct Library {
   songs: Vec<Song>,
   albums: Vec<Vec<SongId>>,
+  playlists: Vec<Playlist>,
 }
 
 impl Library {
   /// group songs together by album artist and album title
-  pub fn new(songs: Vec<Song>) -> Self {
+  pub fn new(songs: Vec<Song>, playlists: Vec<Playlist>) -> Self {
     let mut albums: BTreeMap<_, Vec<SongId>> = BTreeMap::new();
 
     for song in &songs {
@@ -37,7 +44,11 @@ impl Library {
 
     let albums = albums.into_values().collect();
 
-    Self { songs, albums }
+    Self {
+      songs,
+      albums,
+      playlists,
+    }
   }
 
   pub fn songs(&self) -> &[Song] {
@@ -46,6 +57,10 @@ impl Library {
 
   pub fn albums(&self) -> &[Vec<SongId>] {
     &self.albums
+  }
+
+  pub fn playlists(&self) -> &[Playlist] {
+    &self.playlists
   }
 }
 
@@ -64,7 +79,7 @@ mod tests {
         album_artist,
       }
     });
-    let library = Library::new(songs.collect());
+    let library = Library::new(songs.collect(), Vec::new());
 
     library
       .albums()

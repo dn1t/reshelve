@@ -1,3 +1,4 @@
+use amlib::PlaylistId;
 use gpui_kit::{App, AppContext, Context, Entity, Global};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5,6 +6,7 @@ pub enum Page {
   Albums,
   Artists,
   Songs,
+  Playlist(PlaylistId),
 }
 
 pub struct Nav {

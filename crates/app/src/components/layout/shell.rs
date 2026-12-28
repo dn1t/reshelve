@@ -3,7 +3,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::*;
 
 use crate::components::layout::{sidebar::Sidebar, status_bar::StatusBar, toolbar::Toolbar};
-use crate::model::library::Library;
+use crate::model::library::{Library, Playlist};
 
 pub struct Shell {
   library: Option<Library>,
@@ -12,6 +12,13 @@ pub struct Shell {
 impl Shell {
   pub fn new(library: Option<Library>) -> Self {
     Self { library }
+  }
+
+  fn playlists(&self) -> Vec<Playlist> {
+    match &self.library {
+      Some(library) => library.playlists().to_vec(),
+      None => Vec::new(),
+    }
   }
 
   fn status(&self) -> SharedString {
@@ -33,7 +40,7 @@ impl Render for Shell {
       .size_full()
       .items_stretch()
       .text_size(px(13.))
-      .child(Sidebar)
+      .child(Sidebar::new(self.playlists()))
       .child(
         v_flex()
           .flex_1()
