@@ -1,6 +1,7 @@
 use amlib::{PlaylistId, SongId};
-use gpui_kit::SharedString;
+use gpui_kit::{Image, SharedString};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub struct Song {
   pub id: SongId,
@@ -9,6 +10,7 @@ pub struct Song {
   pub album_artist: SharedString,
   pub explicit: bool,
   pub favorite_album: bool,
+  pub cover: Option<Arc<Image>>,
 }
 
 impl Song {
@@ -26,6 +28,7 @@ pub struct Album {
   pub artist: SharedString,
   pub explicit: bool,
   pub favorite: bool,
+  pub cover: Option<Arc<Image>>,
   pub songs: Vec<SongId>,
 }
 
@@ -60,6 +63,7 @@ impl Library {
         artist: artist.clone(),
         explicit: songs.iter().any(|song| song.explicit),
         favorite: songs.iter().any(|song| song.favorite_album),
+        cover: songs.iter().find_map(|song| song.cover.clone()),
         songs: songs.iter().map(|song| song.id).collect(),
       })
       .collect();
@@ -87,6 +91,7 @@ impl Library {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use gpui_kit::ImageFormat;
 
   fn song(id: u32, tags: [&'static str; 3]) -> Song {
     let [artist, album, album_artist] = tags.map(Into::into);
@@ -98,6 +103,7 @@ mod tests {
       album_artist,
       explicit: false,
       favorite_album: false,
+      cover: None,
     }
   }
 
@@ -148,5 +154,20 @@ mod tests {
     let album = &library.albums()[0];
 
     assert!(album.explicit && album.favorite);
+  }
+
+  #[test]
+  fn an_album_has_the_first_cover_of_its_songs() {
+    let mut songs = [1, 2, 3].map(|id| song(id, ["One", "Greatest Hits", "One"]));
+    let [second, third] = [2, 3].map(|byte| {
+      let image = Image::from_bytes(ImageFormat::Png, vec![byte]);
+      Some(Arc::new(image))
+    });
+    songs[1].cover = second.clone();
+    songs[2].cover = third;
+
+    let library = Library::new(songs.into(), Vec::new());
+
+    assert_eq!(library.albums()[0].cover, second);
   }
 }
