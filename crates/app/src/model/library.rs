@@ -1,0 +1,101 @@
+use amlib::SongId;
+use gpui_kit::SharedString;
+use std::collections::BTreeMap;
+
+pub struct Song {
+  pub id: SongId,
+  pub artist: SharedString,
+  pub album: SharedString,
+  pub album_artist: SharedString,
+}
+
+impl Song {
+  fn filed_under(&self) -> &SharedString {
+    match self.album_artist.is_empty() {
+      true => &self.artist,
+      false => &self.album_artist,
+    }
+  }
+}
+
+pub struct Library {
+  songs: Vec<Song>,
+  albums: Vec<Vec<SongId>>,
+}
+
+impl Library {
+  /// group songs together by album artist and album title
+  pub fn new(songs: Vec<Song>) -> Self {
+    let mut albums: BTreeMap<_, Vec<SongId>> = BTreeMap::new();
+
+    for song in &songs {
+      if !song.album.is_empty() {
+        let key = (song.filed_under(), &song.album);
+        albums.entry(key).or_default().push(song.id);
+      }
+    }
+
+    let albums = albums.into_values().collect();
+
+    Self { songs, albums }
+  }
+
+  pub fn songs(&self) -> &[Song] {
+    &self.songs
+  }
+
+  pub fn albums(&self) -> &[Vec<SongId>] {
+    &self.albums
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn albums(songs: &[[&'static str; 3]]) -> Vec<Vec<u32>> {
+    let songs = songs.iter().zip(1..).map(|(song, id)| {
+      let [artist, album, album_artist] = song.map(Into::into);
+
+      Song {
+        id: SongId(id),
+        artist,
+        album,
+        album_artist,
+      }
+    });
+    let library = Library::new(songs.collect());
+
+    library
+      .albums()
+      .iter()
+      .map(|songs| songs.iter().map(|id| id.0).collect())
+      .collect()
+  }
+
+  #[test]
+  fn an_album_is_its_title_and_its_album_artist() {
+    let albums = albums(&[
+      ["One", "Greatest Hits", "One"],
+      ["Two", "Greatest Hits", "Two"],
+      ["One", "Greatest Hits", "The One"],
+      ["One", "Other", "One"],
+      ["Guest", "Greatest Hits", "One"],
+    ]);
+
+    assert_eq!(albums, [vec![1, 5], vec![4], vec![3], vec![2]]);
+  }
+
+  #[test]
+  fn tags_can_be_missing() {
+    let albums = albums(&[
+      ["One", "Greatest Hits", "One"],
+      // artist counts instead of the album artist
+      ["One", "Greatest Hits", ""],
+      // not on an album
+      ["One", "", "One"],
+    ]);
+
+    assert_eq!(albums, [vec![1, 2]]);
+  }
+}

@@ -2,24 +2,30 @@ use gpui_kit::component::Theme;
 use gpui_kit::*;
 
 use crate::components::layout::shell::Shell;
+use crate::model::demo;
 
 mod components;
+mod model;
 mod theme;
 
 fn main() {
-  application().with_assets(assets::Assets).run(|cx| {
+  let library = std::env::args()
+    .any(|arg| arg == "--sample")
+    .then(demo::library);
+
+  application().with_assets(assets::Assets).run(move |cx| {
     init(cx);
     theme::load(cx);
 
     cx.on_window_closed(|cx, _| cx.quit()).detach();
 
-    open_window(window_options(cx), cx, |window, cx| {
+    open_window(window_options(cx), cx, move |window, cx| {
       Theme::sync_system_appearance(Some(window), cx);
       window
         .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
         .detach();
 
-      cx.new(|_| Shell)
+      cx.new(|_| Shell::new(library))
     })
     .detach_and_log_err(cx);
     cx.activate(true);
