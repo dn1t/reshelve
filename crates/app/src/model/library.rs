@@ -32,6 +32,16 @@ pub struct Album {
   pub songs: Vec<SongId>,
 }
 
+impl Album {
+  pub fn matches(&self, text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+
+    [&self.title, &self.artist]
+      .iter()
+      .any(|tag| tag.to_lowercase().contains(&text))
+  }
+}
+
 #[derive(Clone)]
 pub struct Playlist {
   pub id: PlaylistId,
@@ -169,5 +179,24 @@ mod tests {
     let library = Library::new(songs.into(), Vec::new());
 
     assert_eq!(library.albums()[0].cover, second);
+  }
+
+  #[test]
+  fn albums_are_found_by_title_and_artist() {
+    let songs = [
+      song(1, ["Harbor Lights", "Salt & Sodium", ""]),
+      song(2, ["서리", "밤의 지도", ""]),
+    ];
+    let library = Library::new(songs.into(), Vec::new());
+    let found = |text| {
+      let albums = library.albums().iter();
+      albums.filter(|album| album.matches(text)).count()
+    };
+
+    assert_eq!(found(""), 2);
+    assert_eq!(found(" sodium "), 1);
+    assert_eq!(found("HARBOR"), 1);
+    assert_eq!(found("지도"), 1);
+    assert_eq!(found("palisade"), 0);
   }
 }

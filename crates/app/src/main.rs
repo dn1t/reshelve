@@ -30,7 +30,7 @@ fn main() {
         .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
         .detach();
 
-      cx.new(|cx| Shell::new(library, cx))
+      cx.new(|cx| Shell::new(library, window, cx))
     })
     .detach_and_log_err(cx);
     cx.activate(true);

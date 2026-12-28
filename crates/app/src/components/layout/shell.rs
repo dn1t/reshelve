@@ -13,11 +13,11 @@ pub struct Shell {
 }
 
 impl Shell {
-  pub fn new(library: Option<Library>, cx: &mut Context<Self>) -> Self {
+  pub fn new(library: Option<Library>, window: &mut Window, cx: &mut Context<Self>) -> Self {
     let albums = match &library {
       Some(library) if !library.albums().is_empty() => {
         let albums = library.albums().to_vec();
-        Some(cx.new(|_| Albums::new(albums)))
+        Some(cx.new(|cx| Albums::new(albums, window, cx)))
       }
       _ => None,
     };
@@ -62,9 +62,12 @@ impl Shell {
 impl Render for Shell {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let page = Nav::global(cx).read(cx).page();
-    let content = match (page, &self.albums) {
-      (Page::Albums, Some(albums)) => albums.clone().into_any_element(),
-      _ => empty("nothing here yet...", cx).into_any_element(),
+    let (content, search) = match (page, &self.albums) {
+      (Page::Albums, Some(albums)) => (
+        albums.clone().into_any_element(),
+        Some(albums.read(cx).search()),
+      ),
+      _ => (empty("nothing here yet...", cx).into_any_element(), None),
     };
 
     h_flex()
@@ -76,7 +79,7 @@ impl Render for Shell {
         v_flex()
           .flex_1()
           .min_w_0()
-          .child(Toolbar::new(self.title(page)))
+          .child(Toolbar::new(self.title(page), search))
           .child(div().flex_1().min_h_0().child(content))
           .child(StatusBar::new(self.status())),
       )
