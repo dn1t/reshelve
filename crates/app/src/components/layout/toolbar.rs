@@ -1,12 +1,12 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::components::common::drag_area::drag_area;
+use crate::components::common::menu_button::menu_button;
 use crate::model::library::Sort;
 use crate::pages::albums::Albums;
 
@@ -26,7 +26,7 @@ impl Toolbar {
 }
 
 impl RenderOnce for Toolbar {
-  fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+  fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
     drag_area()
       .h_flex()
       .flex_none()
@@ -49,13 +49,13 @@ impl RenderOnce for Toolbar {
       .when_some(self.albums, |this, albums| {
         let search = albums.read(cx).search();
         this
-          .child(sort_button(albums, cx))
+          .child(sort_button(albums, window, cx))
           .child(search_field(&search, cx))
       })
   }
 }
 
-fn sort_button(albums: Entity<Albums>, cx: &App) -> Div {
+fn sort_button(albums: Entity<Albums>, window: &mut Window, cx: &mut App) -> Div {
   let sort = albums.read(cx).sort();
   let icon = Icon::new(IconName::ArrowUpDown).text_color(cx.theme().muted_foreground);
   // no hover color, like the sidebar links
@@ -66,25 +66,20 @@ fn sort_button(albums: Entity<Albums>, cx: &App) -> Div {
     .small()
     .size(px(26.))
     .icon(icon)
-    .tooltip(format!("Sort by {}", sort.label()))
-    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-      Sort::ALL.into_iter().fold(menu, |menu, by| {
-        let albums = albums.clone();
-        let item = PopupMenuItem::element(move |_, _| div().text_size(px(13.)).child(by.label()))
-          .accessibility_label(by.label())
-          .checked(by == sort)
-          .on_click(move |_, _, cx| albums.update(cx, |albums, cx| albums.sort_by(by, cx)));
-
-        menu.item(item)
-      })
-    });
+    .tooltip(format!("Sort by {}", sort.label()));
+  let labels = Sort::ALL.map(Sort::label).to_vec();
+  let current = Sort::ALL.iter().position(|by| *by == sort).unwrap_or(0);
+  let pick = move |ix: usize, cx: &mut App| {
+    albums.update(cx, |albums, cx| albums.sort_by(Sort::ALL[ix], cx));
+  };
+  let menu = menu_button("sort-menu", button, labels, current, pick, window, cx);
 
   div()
     .flex_none()
     .border_1()
     .border_color(cx.theme().input)
     .rounded(cx.theme().radius)
-    .child(button)
+    .child(menu)
 }
 
 fn search_field(search: &Entity<InputState>, cx: &App) -> Div {
