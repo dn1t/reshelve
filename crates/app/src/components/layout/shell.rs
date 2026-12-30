@@ -62,12 +62,10 @@ impl Shell {
 impl Render for Shell {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let page = Nav::global(cx).read(cx).page();
-    let (content, search) = match (page, &self.albums) {
-      (Page::Albums, Some(albums)) => (
-        albums.clone().into_any_element(),
-        Some(albums.read(cx).search()),
-      ),
-      _ => (empty("nothing here yet...", cx).into_any_element(), None),
+    let albums = self.albums.clone().filter(|_| page == Page::Albums);
+    let content = match &albums {
+      Some(albums) => albums.clone().into_any_element(),
+      None => empty("nothing here yet...", cx).into_any_element(),
     };
 
     h_flex()
@@ -79,7 +77,7 @@ impl Render for Shell {
         v_flex()
           .flex_1()
           .min_w_0()
-          .child(Toolbar::new(self.title(page), search))
+          .child(Toolbar::new(self.title(page), albums))
           .child(div().flex_1().min_h_0().child(content))
           .child(StatusBar::new(self.status())),
       )

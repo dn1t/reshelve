@@ -2,7 +2,7 @@ use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-icon_assets!(Icons, [Disc, ListMusic, Music, UserRound]);
+icon_assets!(Icons, [ArrowUpDown, Disc, ListMusic, Music, UserRound]);
 
 pub struct AppAssets;
 

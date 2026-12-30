@@ -40,6 +40,33 @@ impl Album {
       .iter()
       .any(|tag| tag.to_lowercase().contains(&text))
   }
+
+  pub fn sort_key(&self, sort: Sort) -> (String, String) {
+    let artist = self.artist.to_lowercase();
+    let title = self.title.to_lowercase();
+
+    match sort {
+      Sort::Artist => (artist, title),
+      Sort::Title => (title, artist),
+    }
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+  Artist,
+  Title,
+}
+
+impl Sort {
+  pub const ALL: [Self; 2] = [Self::Artist, Self::Title];
+
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::Artist => "Artist",
+      Self::Title => "Title",
+    }
+  }
 }
 
 #[derive(Clone)]
@@ -198,5 +225,27 @@ mod tests {
     assert_eq!(found("HARBOR"), 1);
     assert_eq!(found("지도"), 1);
     assert_eq!(found("palisade"), 0);
+  }
+
+  #[test]
+  fn albums_are_sorted_by_artist_or_title() {
+    let songs = [
+      song(1, ["Zebra", "apple", ""]),
+      song(2, ["ant", "Pear", ""]),
+      song(3, ["Ant", "banana", ""]),
+      song(4, ["서리", "Apple", ""]),
+    ];
+    let library = Library::new(songs.into(), Vec::new());
+    let sorted = |sort| {
+      let mut albums = library.albums().to_vec();
+      albums.sort_by_cached_key(|album| album.sort_key(sort));
+      albums
+        .iter()
+        .map(|album| album.songs[0].0)
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(sorted(Sort::Artist), [3, 2, 1, 4]);
+    assert_eq!(sorted(Sort::Title), [1, 4, 3, 2]);
   }
 }

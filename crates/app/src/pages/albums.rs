@@ -10,7 +10,7 @@ use crate::components::common::cover::cover;
 use crate::components::common::empty::empty;
 use crate::components::common::marks;
 use crate::components::layout::sidebar;
-use crate::model::library::Album;
+use crate::model::library::{Album, Sort};
 
 /// smallest width of a cover
 const COVER: f32 = 148.;
@@ -19,10 +19,11 @@ const PADDING: f32 = 20.;
 
 pub struct Albums {
   albums: Vec<Album>,
-  /// albums that match the search
+  /// albums that match the search, sorted
   shown: Vec<Album>,
   search: Entity<InputState>,
   text: SharedString,
+  sort: Sort,
   scroll: UniformListScrollHandle,
 }
 
@@ -35,31 +36,46 @@ impl Albums {
       let text = search.read(cx).value();
 
       if text != this.text {
-        this.filter(text, cx);
+        this.text = text;
+        this.update_shown(cx);
       }
     })
     .detach();
 
-    Self {
-      shown: albums.clone(),
+    let mut this = Self {
       albums,
+      shown: Vec::new(),
       search,
       text: SharedString::default(),
+      sort: Sort::Artist,
       scroll: UniformListScrollHandle::new(),
-    }
+    };
+    this.update_shown(cx);
+    this
   }
 
   pub fn search(&self) -> Entity<InputState> {
     self.search.clone()
   }
 
-  fn filter(&mut self, text: SharedString, cx: &mut Context<Self>) {
+  pub fn sort(&self) -> Sort {
+    self.sort
+  }
+
+  pub fn sort_by(&mut self, sort: Sort, cx: &mut Context<Self>) {
+    self.sort = sort;
+    self.update_shown(cx);
+  }
+
+  fn update_shown(&mut self, cx: &mut Context<Self>) {
     let albums = self.albums.iter();
     self.shown = albums
-      .filter(|album| album.matches(&text))
+      .filter(|album| album.matches(&self.text))
       .cloned()
       .collect();
-    self.text = text;
+    self
+      .shown
+      .sort_by_cached_key(|album| album.sort_key(self.sort));
     self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     cx.notify();
   }
